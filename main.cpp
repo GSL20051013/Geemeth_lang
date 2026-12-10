@@ -85,15 +85,51 @@ struct alignas(8) namestring {
             int cnt = j - i;
 
             if (i == 0 || j == len) {
-                out.append(cnt, '_');       // keep leading or trailing '_'
+                out.append(cnt, '_');
             } else {
-                out.append(cnt - 1, '_');   // middle: remove one '_'
+                out.append(cnt - 1, '_');
             }
 
             cap_next = true;
             i = j - 1;
         }
         return out;
+    }
+};
+}
+
+namespace id {
+
+struct alignas(8) funcid {
+    static constexpr uint64_t NAME_MASK = (1ULL << 50) - 1;
+
+    uint64_t data{};
+
+    constexpr funcid() noexcept = default;
+
+    constexpr funcid(string::namestring name, uint8_t param_no = 0, uint8_t return_type = 0) noexcept
+        : data(name.raw()
+             | (static_cast<uint64_t>(param_no & 0x3F) << 50)
+             | (static_cast<uint64_t>(return_type) << 56)) {}
+
+    constexpr uint64_t raw() const noexcept { return data; }
+
+    constexpr uint8_t param_no() const noexcept {
+        return static_cast<uint8_t>((data >> 50) & 0x3FULL);
+    }
+
+    constexpr uint8_t return_type() const noexcept {
+        return static_cast<uint8_t>(data >> 56);
+    }
+
+    constexpr bool operator==(const funcid& other) const noexcept {
+        return data == other.data;
+    }
+
+    constexpr std::string view() const {
+        string::namestring ns;
+        ns.data = data & NAME_MASK;
+        return ns.funcview();
     }
 };
 
