@@ -7,12 +7,60 @@
 #include <cstdio>
 #include <charconv>
 #include <cstddef>
+#include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #elif defined(_WIN32)
 #include <io.h>
 #endif
+
+
+#define OP_HALT       0
+#define JMP           1
+#define JMP_FALSE     2
+#define JMP_TRUE      3
+#define CALL          4
+#define RET           5
+#define RET_VOID      6
+#define ALLOC_LOCALS  7
+
+#define PUSH_VAL      8
+#define POP_VAL       9
+#define ASSIGN_VAR    10
+#define LOAD_VAR      11
+#define STORE_VAR     12
+#define LOAD_LOCAL    13
+#define STORE_LOCAL   14
+
+#define ADD_I64       15
+#define SUB_I64       16
+#define MUL_I64       17
+#define DIV_I64       18
+#define MOD_I64       19
+#define NEG_I64       20
+#define EQ_I64        21
+#define NE_I64        22
+#define LT_I64        23
+#define LE_I64        24
+#define GT_I64        25
+#define GE_I64        26
+
+#define ADD_F64       27
+#define SUB_F64       28
+#define MUL_F64       29
+#define DIV_F64       30
+#define LT_F64        31
+#define GT_F64        32
+
+#define NOT_BOOL      33
+
+#define PRINT_I64     34
+#define PRINT_F64     35
+#define PRINT_BOOL    36
+#define PRINT_STR8    37
+#define INPUT_I64     38
+#define INPUT_STR8    39
 
 namespace string {
 
@@ -473,12 +521,59 @@ inline FastReader& reader() noexcept {
     static FastReader instance;
     return instance;
 }
+struct alignas(8) complex {
+    int32_t real{};
+    int32_t imaginary{};
+
+    constexpr uint64_t raw() const noexcept {
+        return std::bit_cast<uint64_t>(*this);
+    }
+    constexpr bool operator==(const complex& o) const noexcept {
+        return raw() == o.raw();
+    }
+};
+
+struct alignas(8) shortintpack {
+    int8_t data[8]{};
+
+    constexpr uint64_t raw() const noexcept {
+        return std::bit_cast<uint64_t>(*this);
+    }
+    constexpr bool operator==(const shortintpack& o) const noexcept {
+        return raw() == o.raw();
+    }
+};
+
+inline void write_custom(FastWriter& w, const complex& c) noexcept {
+    w.write("(");
+    w.write(static_cast<int64_t>(c.real));
+    if (c.imaginary >= 0) w.write("+");
+    w.write(static_cast<int64_t>(c.imaginary));
+    w.write("i)");
+}
+
+inline void write_custom(FastWriter& w, const shortintpack& pack) noexcept {
+    w.put_char('[');
+    bool first = true;
+    for (int i = 0; i < 8; ++i) {
+        if (pack.data[i] == INT8_MIN) break;
+        if (!first) w.write(", ");
+        first = false;
+        w.write(static_cast<int64_t>(pack.data[i]));
+    }
+    w.put_char(']');
+}
 
 template <typename... Args>
 inline void print(const Args&... args) noexcept {
     auto& w = writer();
     bool first = true;
-    ((first ? (first = false) : w.put_char(' '), w.write(args)), ...);
+    auto emit = [&](const auto& arg) {
+        if (!first) w.put_char(' ');
+        first = false;
+        w.write(arg);
+    };
+    (emit(args), ...);
     w.put_nl();
 }
 
@@ -492,52 +587,287 @@ inline std::string input(std::string_view prompt = {}) {
 
 }
 
+namespace lexer {
 
-#define OP_HALT       0
-#define JMP           1
-#define JMP_FALSE     2
-#define JMP_TRUE      3
-#define CALL          4
-#define RET           5
-#define RET_VOID      6
-#define ALLOC_LOCALS  7
+enum class Tok : uint8_t {
+    Eof = 0,
+    Newline,
+    Indent,
+    Dedent,
 
-#define PUSH_VAL      8
-#define POP_VAL       9
-#define ASSIGN_VAR    10
-#define LOAD_VAR      11
-#define STORE_VAR     12
-#define LOAD_LOCAL    13
-#define STORE_LOCAL   14
+    // Identifiers & Literals
+    Ident,      // payload holds string::shortstring.raw() if <= 8 chars
+    IntLit,     // payload holds int64_t
+    FloatLit,   // payload holds double (bit_cast)
+    StrLit,     // payload holds string::shortstring.raw() if <= 8 chars
 
-#define ADD_I64       15
-#define SUB_I64       16
-#define MUL_I64       17
-#define DIV_I64       18
-#define MOD_I64       19
-#define NEG_I64       20
-#define EQ_I64        21
-#define NE_I64        22
-#define LT_I64        23
-#define LE_I64        24
-#define GT_I64        25
-#define GE_I64        26
+    // Keywords
+    Def,
+    Class,
+    Pass,
+    Return,
+    If,
+    Else,
+    While,
+    True,
+    False,
 
-#define ADD_F64       27
-#define SUB_F64       28
-#define MUL_F64       29
-#define DIV_F64       30
-#define LT_F64        31
-#define GT_F64        32
+    // Operators & Punctuation
+    Assign,      // =
+    Arrow,       // ->
+    Plus,        // +
+    Minus,       // -
+    Star,        // *
+    Slash,       // /
+    Percent,     // %
+    Eq,          // ==
+    Ne,          // !=
+    Lt,          // <
+    Le,          // <=
+    Gt,          // >
+    Ge,          // >=
+    Colon,       // :
+    Comma,       // ,
+    Dot,         // .
+    LParen,      // (
+    RParen,      // )
 
-#define NOT_BOOL      33
+    // Comments
+    CommentWarn,
+    CommentTodo,
+    CommentColor // payload holds 24-bit RGB integer
+};
 
-#define PRINT_I64     34
-#define PRINT_F64     35
-#define PRINT_BOOL    36
-#define PRINT_STR8    37
-#define INPUT_I64     38
-#define INPUT_STR8    39
+struct Token {
+    Tok type{Tok::Eof};
+    uint32_t line{1};
+    uint16_t col{1};
+    uint64_t payload{0}; // holds raw data (int, shortstring raw, RGB hex, etc.)
+};
+
+class Lexer {
+    std::string_view src;
+    std::size_t pos{0};
+    uint32_t line{1};
+    uint16_t col{1};
+
+    // Indentation stack for Python-style indentation
+    uint16_t indent_stack[64]{0};
+    int indent_sp{0};
+    int pending_dedents{0};
+    bool at_line_start{true};
+
+    char peek() const noexcept {
+        return pos < src.size() ? src[pos] : '\0';
+    }
+
+    char advance() noexcept {
+        if (pos >= src.size()) return '\0';
+        char c = src[pos++];
+        col++;
+        return c;
+    }
+
+    bool match(char expected) noexcept {
+        if (peek() == expected) {
+            advance();
+            return true;
+        }
+        return false;
+    }
+
+    static bool is_alpha(char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
+
+    static bool is_digit(char c) noexcept {
+        return c >= '0' && c <= '9';
+    }
+
+    static bool is_hex(char c) noexcept {
+        return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    static uint8_t hex_val(char c) noexcept {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        return static_cast<uint8_t>(c - 'A' + 10);
+    }
+
+public:
+    explicit Lexer(std::string_view source) noexcept : src(source) {}
+
+    Token next_token() {
+        if (pending_dedents > 0) {
+            pending_dedents--;
+            return Token{Tok::Dedent, line, col, 0};
+        }
+
+        // Handle line start indentation
+        if (at_line_start) {
+            at_line_start = false;
+            uint16_t spaces = 0;
+            while (peek() == ' ') {
+                advance();
+                spaces++;
+            }
+
+            // Ignore empty lines or comments at line start
+            if (peek() == '\n' || peek() == '\r' || peek() == '#') {
+                // fall through to normal token loop
+            } else if (spaces > indent_stack[indent_sp]) {
+                indent_stack[++indent_sp] = spaces;
+                return Token{Tok::Indent, line, col, spaces};
+            } else if (spaces < indent_stack[indent_sp]) {
+                while (indent_sp > 0 && indent_stack[indent_sp] > spaces) {
+                    indent_sp--;
+                    pending_dedents++;
+                }
+                if (pending_dedents > 0) {
+                    pending_dedents--;
+                    return Token{Tok::Dedent, line, col, 0};
+                }
+            }
+        }
+
+        // Skip horizontal whitespace inside a line
+        while (peek() == ' ' || peek() == '\t') {
+            advance();
+        }
+
+        uint32_t tok_line = line;
+        uint16_t tok_col = col;
+        char c = advance();
+
+        if (c == '\0') {
+            // Emit remaining dedents at end of file
+            if (indent_sp > 0) {
+                indent_sp--;
+                return Token{Tok::Dedent, tok_line, tok_col, 0};
+            }
+            return Token{Tok::Eof, tok_line, tok_col, 0};
+        }
+
+        // Newline
+        if (c == '\n' || (c == '\r' && match('\n'))) {
+            line++;
+            col = 1;
+            at_line_start = true;
+            return Token{Tok::Newline, tok_line, tok_col, 0};
+        }
+
+        // Comments (#WARNING:, #TODO:, #FFFFFF:)
+        if (c == '#') {
+            std::size_t start = pos;
+            while (peek() != '\n' && peek() != '\0') advance();
+            std::string_view comment = src.substr(start, pos - start);
+
+            if (comment.starts_with("WARNING:")) {
+                return Token{Tok::CommentWarn, tok_line, tok_col, 0};
+            }
+            if (comment.starts_with("TODO:")) {
+                return Token{Tok::CommentTodo, tok_line, tok_col, 0};
+            }
+            if (comment.size() >= 7 && comment[6] == ':' && 
+                is_hex(comment[0]) && is_hex(comment[1]) && is_hex(comment[2]) &&
+                is_hex(comment[3]) && is_hex(comment[4]) && is_hex(comment[5])) {
+                uint32_t rgb = 0;
+                for (int i = 0; i < 6; ++i) rgb = (rgb << 4) | hex_val(comment[i]);
+                return Token{Tok::CommentColor, tok_line, tok_col, rgb};
+            }
+            // Normal comment: recurse to get next real token
+            return next_token();
+        }
+
+        // Operators & Punctuation
+        switch (c) {
+            case '(': return Token{Tok::LParen, tok_line, tok_col, 0};
+            case ')': return Token{Tok::RParen, tok_line, tok_col, 0};
+            case ':': return Token{Tok::Colon, tok_line, tok_col, 0};
+            case ',': return Token{Tok::Comma, tok_line, tok_col, 0};
+            case '.': return Token{Tok::Dot, tok_line, tok_col, 0};
+            case '+': return Token{Tok::Plus, tok_line, tok_col, 0};
+            case '*': return Token{Tok::Star, tok_line, tok_col, 0};
+            case '/': return Token{Tok::Slash, tok_line, tok_col, 0};
+            case '%': return Token{Tok::Percent, tok_line, tok_col, 0};
+
+            case '-': {
+                if (match('>')) return Token{Tok::Arrow, tok_line, tok_col, 0};
+                return Token{Tok::Minus, tok_line, tok_col, 0};
+            }
+            case '=': {
+                if (match('=')) return Token{Tok::Eq, tok_line, tok_col, 0};
+                return Token{Tok::Assign, tok_line, tok_col, 0};
+            }
+            case '!': {
+                if (match('=')) return Token{Tok::Ne, tok_line, tok_col, 0};
+                break;
+            }
+            case '<': {
+                if (match('=')) return Token{Tok::Le, tok_line, tok_col, 0};
+                return Token{Tok::Lt, tok_line, tok_col, 0};
+            }
+            case '>': {
+                if (match('=')) return Token{Tok::Ge, tok_line, tok_col, 0};
+                return Token{Tok::Gt, tok_line, tok_col, 0};
+            }
+            case '"': case '\'': {
+                char quote = c;
+                std::size_t start = pos;
+                while (peek() != quote && peek() != '\0' && peek() != '\n') advance();
+                std::string_view text = src.substr(start, pos - start);
+                if (peek() == quote) advance();
+                return Token{Tok::StrLit, tok_line, tok_col, string::shortstring(text).raw()};
+            }
+            default: break;
+        }
+
+        // Numbers (Int or Float)
+        if (is_digit(c)) {
+            uint64_t val = static_cast<uint64_t>(c - '0');
+            while (is_digit(peek())) {
+                val = val * 10 + static_cast<uint64_t>(advance() - '0');
+            }
+            // Check for float dot
+            if (peek() == '.' && is_digit(pos + 1 < src.size() ? src[pos + 1] : '\0')) {
+                advance(); // consume '.'
+                double fval = static_cast<double>(val);
+                double factor = 0.1;
+                while (is_digit(peek())) {
+                    fval += static_cast<double>(advance() - '0') * factor;
+                    factor *= 0.1;
+                }
+                return Token{Tok::FloatLit, tok_line, tok_col, std::bit_cast<uint64_t>(fval)};
+            }
+            return Token{Tok::IntLit, tok_line, tok_col, val};
+        }
+
+        // Identifiers & Keywords
+        if (is_alpha(c)) {
+            std::size_t start = pos - 1;
+            while (is_alpha(peek()) || is_digit(peek())) advance();
+            std::string_view text = src.substr(start, pos - start);
+
+            // Keywords
+            if (text == "def")    return Token{Tok::Def, tok_line, tok_col, 0};
+            if (text == "class")  return Token{Tok::Class, tok_line, tok_col, 0};
+            if (text == "pass")   return Token{Tok::Pass, tok_line, tok_col, 0};
+            if (text == "return") return Token{Tok::Return, tok_line, tok_col, 0};
+            if (text == "if")     return Token{Tok::If, tok_line, tok_col, 0};
+            if (text == "else")   return Token{Tok::Else, tok_line, tok_col, 0};
+            if (text == "while")  return Token{Tok::While, tok_line, tok_col, 0};
+            if (text == "True")   return Token{Tok::True, tok_line, tok_col, 1};
+            if (text == "False")  return Token{Tok::False, tok_line, tok_col, 0};
+
+            // Identifier (pack <= 8 chars into shortstring)
+            return Token{Tok::Ident, tok_line, tok_col, string::shortstring(text).raw()};
+        }
+
+        return Token{Tok::Eof, tok_line, tok_col, 0};
+    }
+};
+
+}
 
 namespace vm {
 
@@ -749,4 +1079,41 @@ int run(const uint8_t* base_byte, const uint64_t* base_data) {
     }
 }
 
+}
+
+int main() {
+    // Variable keys packed into 8B shortstrings
+    uint64_t k_number1 = string::shortstring("number1").raw();
+    uint64_t k_mynum   = string::shortstring("mynum").raw();
+
+    // 1-byte Opcode Stream
+    const uint8_t byte_code[] = {
+        ASSIGN_VAR,   // number1 = 45
+        LOAD_VAR,     // push number1 (45)
+        PUSH_VAL,     // push 1
+        ADD_I64,      // 45 + 1 -> pushes 46
+        STORE_VAR,    // mynum = 46
+        LOAD_VAR,     // push mynum
+        PRINT_I64,    // print(mynum)
+        OP_HALT       // exit
+    };
+
+    // 8-byte Aligned Operand Stream
+    const uint64_t data_pool[] = {
+        k_number1,    // for ASSIGN_VAR: key
+        45,           // for ASSIGN_VAR: value
+        k_number1,    // for LOAD_VAR: key
+        1,            // for PUSH_VAL: literal 1
+        k_mynum,      // for STORE_VAR: key
+        k_mynum       // for LOAD_VAR: key
+    };
+
+    // Run VM
+    int exit_code = vm::run(byte_code, data_pool);
+
+    // Verify globals() received the value correctly in flatmap
+    uint64_t mynum_in_globals = builtin::globals().get(k_mynum);
+    builtin::print("globals check: mynum =", static_cast<int64_t>(mynum_in_globals));
+
+    return exit_code;
 }
