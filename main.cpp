@@ -4,8 +4,15 @@
 #include <string_view>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <charconv>
 #include <cstddef>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <io.h>
+#endif
 
 namespace string {
 
@@ -313,6 +320,174 @@ public:
 inline flatmap& globals() {
     static flatmap instance;
     return instance;
+}
+
+class FastWriter {
+    static constexpr std::size_t BUF_SIZE = 1 << 16;
+    char buf[BUF_SIZE];
+
+public:
+    std::size_t pos = 0;
+
+    ~FastWriter() { flush(); }
+
+    inline void flush() noexcept {
+        if (pos > 0) {
+            std::fwrite(buf, 1, pos, stdout);
+            pos = 0;
+        }
+    }
+
+    inline void ensure(std::size_t n) noexcept {
+        if (pos + n > BUF_SIZE) [[unlikely]] {
+            flush();
+        }
+    }
+
+    inline char* cur() noexcept { return buf + pos; }
+    inline void put_char(char c) noexcept { ensure(1); buf[pos++] = c; }
+    inline void put_nl() noexcept { ensure(1); buf[pos++] = '\n'; }
+
+    inline void write(std::string_view sv) noexcept {
+        if (sv.size() >= BUF_SIZE) [[unlikely]] {
+            flush();
+            std::fwrite(sv.data(), 1, sv.size(), stdout);
+            return;
+        }
+        ensure(sv.size());
+        std::memcpy(buf + pos, sv.data(), sv.size());
+        pos += sv.size();
+    }
+
+    inline void write(const char* s) noexcept { write(std::string_view{s}); }
+    inline void write(string::shortstring s) noexcept { write(s.view()); }
+    inline void write(bool b) noexcept { write(b ? std::string_view{"True"} : std::string_view{"False"}); }
+    inline void write(char c) noexcept { put_char(c); }
+
+    inline void write(uint64_t val) noexcept {
+        ensure(24);
+        auto [p, _] = std::to_chars(cur(), buf + BUF_SIZE, val);
+        pos = static_cast<std::size_t>(p - buf);
+    }
+
+    inline void write(int64_t val) noexcept {
+        ensure(24);
+        auto [p, _] = std::to_chars(cur(), buf + BUF_SIZE, val);
+        pos = static_cast<std::size_t>(p - buf);
+    }
+
+    inline void write(int32_t val) noexcept { write(static_cast<int64_t>(val)); }
+    inline void write(uint32_t val) noexcept { write(static_cast<uint64_t>(val)); }
+
+    inline void write(double val) noexcept {
+        ensure(64);
+        auto [p, _] = std::to_chars(cur(), buf + BUF_SIZE, val);
+        pos = static_cast<std::size_t>(p - buf);
+    }
+};
+
+inline FastWriter& writer() noexcept {
+    static FastWriter instance;
+    return instance;
+}
+
+class FastReader {
+    static constexpr std::size_t BUF_SIZE = 1 << 16;
+    char buf[BUF_SIZE];
+    std::size_t pos = 0;
+    std::size_t len = 0;
+
+    [[gnu::noinline]] bool refill() noexcept {
+        writer().flush(); // flush any pending output before blocking on stdin
+        pos = 0;
+    #if defined(__unix__) || defined(__APPLE__)
+        ssize_t n = ::read(STDIN_FILENO, buf, BUF_SIZE);
+        len = (n > 0) ? static_cast<std::size_t>(n) : 0;
+    #elif defined(_WIN32)
+        int n = ::_read(0, buf, static_cast<unsigned int>(BUF_SIZE));
+        len = (n > 0) ? static_cast<std::size_t>(n) : 0;
+    #else
+        len = std::fread(buf, 1, BUF_SIZE, stdin);
+    #endif
+        return len > 0;
+    }
+
+    inline int next_char() noexcept {
+        if (pos >= len) [[unlikely]] {
+            if (!refill()) return -1;
+        }
+        return static_cast<unsigned char>(buf[pos++]);
+    }
+
+public:
+    inline uint64_t read_uint64() noexcept {
+        int c = next_char();
+        while (c != -1 && static_cast<unsigned>(c) <= ' ') c = next_char();
+        uint64_t val = 0;
+        while (static_cast<unsigned>(c - '0') < 10u) {
+            val = val * 10 + static_cast<uint64_t>(c - '0');
+            c = next_char();
+        }
+        return val;
+    }
+
+    inline int64_t read_int64() noexcept {
+        int c = next_char();
+        while (c != -1 && static_cast<unsigned>(c) <= ' ') c = next_char();
+        bool neg = false;
+        if (c == '-') { neg = true; c = next_char(); }
+        else if (c == '+') { c = next_char(); }
+        uint64_t val = 0;
+        while (static_cast<unsigned>(c - '0') < 10u) {
+            val = val * 10 + static_cast<uint64_t>(c - '0');
+            c = next_char();
+        }
+        return neg ? -static_cast<int64_t>(val) : static_cast<int64_t>(val);
+    }
+
+    inline string::shortstring read_shortstring() noexcept {
+        int c = next_char();
+        while (c != -1 && static_cast<unsigned>(c) <= ' ') c = next_char();
+        string::shortstring ss{};
+        std::size_t idx = 0;
+        while (c != -1 && static_cast<unsigned>(c) > ' ') {
+            if (idx < 8) ss.text[idx++] = static_cast<char>(c);
+            c = next_char();
+        }
+        return ss;
+    }
+
+    inline std::string read_line() {
+        std::string line;
+        int c = next_char();
+        while (c != -1 && c != '\n') {
+            line.push_back(static_cast<char>(c));
+            c = next_char();
+        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        return line;
+    }
+};
+
+inline FastReader& reader() noexcept {
+    static FastReader instance;
+    return instance;
+}
+
+template <typename... Args>
+inline void print(const Args&... args) noexcept {
+    auto& w = writer();
+    bool first = true;
+    ((first ? (first = false) : w.put_char(' '), w.write(args)), ...);
+    w.put_nl();
+}
+
+inline std::string input(std::string_view prompt = {}) {
+    if (!prompt.empty()) {
+        writer().write(prompt);
+        writer().flush();
+    }
+    return reader().read_line();
 }
 
 }
