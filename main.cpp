@@ -491,3 +491,262 @@ inline std::string input(std::string_view prompt = {}) {
 }
 
 }
+
+
+#define OP_HALT       0
+#define JMP           1
+#define JMP_FALSE     2
+#define JMP_TRUE      3
+#define CALL          4
+#define RET           5
+#define RET_VOID      6
+#define ALLOC_LOCALS  7
+
+#define PUSH_VAL      8
+#define POP_VAL       9
+#define ASSIGN_VAR    10
+#define LOAD_VAR      11
+#define STORE_VAR     12
+#define LOAD_LOCAL    13
+#define STORE_LOCAL   14
+
+#define ADD_I64       15
+#define SUB_I64       16
+#define MUL_I64       17
+#define DIV_I64       18
+#define MOD_I64       19
+#define NEG_I64       20
+#define EQ_I64        21
+#define NE_I64        22
+#define LT_I64        23
+#define LE_I64        24
+#define GT_I64        25
+#define GE_I64        26
+
+#define ADD_F64       27
+#define SUB_F64       28
+#define MUL_F64       29
+#define DIV_F64       30
+#define LT_F64        31
+#define GT_F64        32
+
+#define NOT_BOOL      33
+
+#define PRINT_I64     34
+#define PRINT_F64     35
+#define PRINT_BOOL    36
+#define PRINT_STR8    37
+#define INPUT_I64     38
+#define INPUT_STR8    39
+
+namespace vm {
+
+struct Frame {
+    const uint8_t* ret_byte;
+    const uint64_t* ret_data;
+    uint64_t* prev_fp;
+};
+
+int run(const uint8_t* base_byte, const uint64_t* base_data) {
+    const uint8_t* byte = base_byte;
+    const uint64_t* data = base_data;
+
+    uint64_t stack[4096];
+    uint64_t* sp = stack;
+    uint64_t* fp = stack;
+
+    Frame frames[256];
+    uint32_t frame_depth = 0;
+
+    while (true) {
+        switch (*byte++) {
+        case OP_HALT: {
+            builtin::writer().flush();
+            return 0;
+        }
+
+        case JMP: {
+            uint64_t target = *data++;
+            byte = base_byte + (target >> 32);
+            data = base_data + static_cast<uint32_t>(target);
+            break;
+        }
+        case JMP_FALSE: {
+            uint64_t target = *data++;
+            if (*--sp == 0) {
+                byte = base_byte + (target >> 32);
+                data = base_data + static_cast<uint32_t>(target);
+            }
+            break;
+        }
+        case JMP_TRUE: {
+            uint64_t target = *data++;
+            if (*--sp != 0) {
+                byte = base_byte + (target >> 32);
+                data = base_data + static_cast<uint32_t>(target);
+            }
+            break;
+        }
+
+        case CALL: {
+            uint64_t target = *data++;
+            uint64_t argc = *data++;
+            frames[frame_depth++] = {byte, data, fp};
+            fp = sp - argc;
+            byte = base_byte + (target >> 32);
+            data = base_data + static_cast<uint32_t>(target);
+            break;
+        }
+        case RET: {
+            uint64_t ret_val = *--sp;
+            sp = fp;
+            Frame f = frames[--frame_depth];
+            fp = f.prev_fp;
+            byte = f.ret_byte;
+            data = f.ret_data;
+            *sp++ = ret_val;
+            break;
+        }
+        case RET_VOID: {
+            sp = fp;
+            Frame f = frames[--frame_depth];
+            fp = f.prev_fp;
+            byte = f.ret_byte;
+            data = f.ret_data;
+            break;
+        }
+        case ALLOC_LOCALS: {
+            sp += *data++;
+            break;
+        }
+
+        case PUSH_VAL: {
+            *sp++ = *data++;
+            break;
+        }
+        case POP_VAL: {
+            --sp;
+            break;
+        }
+        case ASSIGN_VAR: {
+            uint64_t key = *data++;
+            uint64_t val = *data++;
+            builtin::globals().set(key, val);
+            break;
+        }
+        case LOAD_VAR: {
+            *sp++ = builtin::globals().get(*data++);
+            break;
+        }
+        case STORE_VAR: {
+            builtin::globals().set(*data++, *--sp);
+            break;
+        }
+        case LOAD_LOCAL: {
+            *sp++ = fp[*data++];
+            break;
+        }
+        case STORE_LOCAL: {
+            fp[*data++] = *--sp;
+            break;
+        }
+
+        case ADD_I64: {
+            int64_t b = static_cast<int64_t>(*--sp);
+            int64_t a = static_cast<int64_t>(sp[-1]);
+            sp[-1] = static_cast<uint64_t>(a + b);
+            break;
+        }
+        case SUB_I64: {
+            int64_t b = static_cast<int64_t>(*--sp);
+            int64_t a = static_cast<int64_t>(sp[-1]);
+            sp[-1] = static_cast<uint64_t>(a - b);
+            break;
+        }
+        case MUL_I64: {
+            int64_t b = static_cast<int64_t>(*--sp);
+            int64_t a = static_cast<int64_t>(sp[-1]);
+            sp[-1] = static_cast<uint64_t>(a * b);
+            break;
+        }
+        case DIV_I64: {
+            int64_t b = static_cast<int64_t>(*--sp);
+            int64_t a = static_cast<int64_t>(sp[-1]);
+            sp[-1] = static_cast<uint64_t>(a / b);
+            break;
+        }
+        case MOD_I64: {
+            int64_t b = static_cast<int64_t>(*--sp);
+            int64_t a = static_cast<int64_t>(sp[-1]);
+            sp[-1] = static_cast<uint64_t>(a % b);
+            break;
+        }
+        case NEG_I64: {
+            sp[-1] = static_cast<uint64_t>(-static_cast<int64_t>(sp[-1]));
+            break;
+        }
+
+        case EQ_I64: { uint64_t b = *--sp; sp[-1] = (sp[-1] == b); break; }
+        case NE_I64: { uint64_t b = *--sp; sp[-1] = (sp[-1] != b); break; }
+        case LT_I64: { int64_t b = static_cast<int64_t>(*--sp); sp[-1] = (static_cast<int64_t>(sp[-1]) < b); break; }
+        case LE_I64: { int64_t b = static_cast<int64_t>(*--sp); sp[-1] = (static_cast<int64_t>(sp[-1]) <= b); break; }
+        case GT_I64: { int64_t b = static_cast<int64_t>(*--sp); sp[-1] = (static_cast<int64_t>(sp[-1]) > b); break; }
+        case GE_I64: { int64_t b = static_cast<int64_t>(*--sp); sp[-1] = (static_cast<int64_t>(sp[-1]) >= b); break; }
+
+        case ADD_F64: {
+            double b = std::bit_cast<double>(*--sp);
+            double a = std::bit_cast<double>(sp[-1]);
+            sp[-1] = std::bit_cast<uint64_t>(a + b);
+            break;
+        }
+        case SUB_F64: {
+            double b = std::bit_cast<double>(*--sp);
+            double a = std::bit_cast<double>(sp[-1]);
+            sp[-1] = std::bit_cast<uint64_t>(a - b);
+            break;
+        }
+        case MUL_F64: {
+            double b = std::bit_cast<double>(*--sp);
+            double a = std::bit_cast<double>(sp[-1]);
+            sp[-1] = std::bit_cast<uint64_t>(a * b);
+            break;
+        }
+        case DIV_F64: {
+            double b = std::bit_cast<double>(*--sp);
+            double a = std::bit_cast<double>(sp[-1]);
+            sp[-1] = std::bit_cast<uint64_t>(a / b);
+            break;
+        }
+        case LT_F64: {
+            double b = std::bit_cast<double>(*--sp);
+            double a = std::bit_cast<double>(sp[-1]);
+            sp[-1] = (a < b);
+            break;
+        }
+        case GT_F64: {
+            double b = std::bit_cast<double>(*--sp);
+            double a = std::bit_cast<double>(sp[-1]);
+            sp[-1] = (a > b);
+            break;
+        }
+
+        case NOT_BOOL: {
+            sp[-1] = (*sp == 0 ? 0 : 0); // clean fix below
+            sp[-1] = (sp[-1] == 0);
+            break;
+        }
+
+        case PRINT_I64:  { builtin::print(static_cast<int64_t>(*--sp)); break; }
+        case PRINT_F64:  { builtin::print(std::bit_cast<double>(*--sp)); break; }
+        case PRINT_BOOL: { builtin::print((*--sp) != 0); break; }
+        case PRINT_STR8: { builtin::print(std::bit_cast<string::shortstring>(*--sp)); break; }
+        case INPUT_I64:  { *sp++ = static_cast<uint64_t>(builtin::reader().read_int64()); break; }
+        case INPUT_STR8: { *sp++ = builtin::reader().read_shortstring().raw(); break; }
+
+        default:
+            return 1;
+        }
+    }
+}
+
+}
