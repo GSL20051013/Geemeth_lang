@@ -26,7 +26,7 @@ struct alignas(8) data {
     constexpr bool operator!=(const data& o) const noexcept { return value != o.value; }
 
     constexpr uint64_t get_bits(int start, int count) const noexcept {
-        uint64_t mask = (count >= 64) ? ~0ULL : ((1ULL << count) - 1);
+        uint64_t mask  = (count >= 64) ? ~0ULL : ((1ULL << count) - 1);
         return (value >> start) & mask;
     }
 
