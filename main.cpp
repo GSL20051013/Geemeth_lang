@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <chrono>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
@@ -364,6 +365,35 @@ inline flatmap& globals() {
     static flatmap instance;
     return instance;
 }
+
+inline uint64_t now_ns() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count()
+    );
+}
+
+struct Timer {
+    uint64_t start_ns{now_ns()};
+
+    inline void reset() noexcept { start_ns = now_ns(); }
+    inline uint64_t elapsed_ns() const noexcept { return now_ns() - start_ns; }
+    inline double elapsed_us() const noexcept { return static_cast<double>(elapsed_ns()) / 1'000.0; }
+    inline double elapsed_ms() const noexcept { return static_cast<double>(elapsed_ns()) / 1'000'000.0; }
+    inline double elapsed_s()  const noexcept { return static_cast<double>(elapsed_ns()) / 1'000'000'000.0; }
+};
+
+struct ScopedTimer {
+    const char* label;
+    uint64_t start_ns{now_ns()};
+
+    explicit ScopedTimer(const char* name) noexcept : label(name) {}
+    ~ScopedTimer() {
+        double ms = static_cast<double>(now_ns() - start_ns) / 1'000'000.0;
+        print(label, ms, "ms");
+    }
+};
 
 }
 
