@@ -1,12 +1,11 @@
 #include <bit>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 #include <string_view>
-#include <cstddef>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
@@ -14,28 +13,67 @@
 #include <io.h>
 #endif
 
-namespace GSL{
+namespace GSL {
 
-struct alignas(8) data {
-    uint64_t value{};
+inline constexpr char STR_END = '\0';
 
-    constexpr data() noexcept = default;
-    constexpr data(uint64_t v) noexcept : value(v) {}
+struct alignas(8) BinHeader {
+    char     magic[4]          = {'G', 'S', 'L', 'B'};
+    uint16_t version           = 1;
+    uint16_t flags             = 0;
+    uint32_t global_slot_count = 0;
+    uint32_t byte_code_size    = 0;
+    uint32_t data_pool_count   = 0;
+    uint32_t string_pool_size  = 0;
+    uint32_t entry_point       = 0;
+    uint32_t reserved          = 0;
 
-    constexpr uint64_t raw() const noexcept { return value; }
-    constexpr bool operator==(const data& o) const noexcept { return value == o.value; }
-    constexpr bool operator!=(const data& o) const noexcept { return value != o.value; }
-
-    constexpr uint64_t get_bits(int start, int count) const noexcept {
-        uint64_t mask = (count >= 64) ? ~0ULL : ((1ULL << count) - 1);
-        return (value >> start) & mask;
-    }
-
-    constexpr void set_bits(int start, int count, uint64_t val) noexcept {
-        uint64_t mask = (count >= 64) ? ~0ULL : ((1ULL << count) - 1);
-        value = (value & ~(mask << start)) | ((val & mask) << start);
+    static constexpr uint16_t FLAG_NEEDS_DICT = 1 << 0;
+    constexpr bool needs_dict() const noexcept {
+        return (flags & FLAG_NEEDS_DICT) != 0;
     }
 };
+
+static_assert(sizeof(BinHeader) == 32, "Header must be strictly 32 bytes");
+
+
+template <typename T = uint64_t>
+struct data {
+
+    T value{};
+
+    constexpr data() noexcept = default;
+    constexpr data(T v) noexcept : value(v) {}
+    static inline data from_ptr(const void* p) noexcept requires (sizeof(T) == 8) {
+        return data(static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(p)));
+    }
+    template <typename Ptr = const char*>
+    inline Ptr as_ptr() const noexcept requires (sizeof(T) == 8) {
+        return reinterpret_cast<Ptr>(static_cast<std::uintptr_t>(value));
+    }
+    constexpr T raw() const noexcept { return value; }
+    constexpr bool operator==(const data& o) const noexcept { return value == o.value; }
+    constexpr bool operator!=(const data& o) const noexcept { return value != o.value; }
+    inline const char* as_chars() const noexcept { return reinterpret_cast<const char*>(&value); }
+    constexpr T get_bits(int start, int count) const noexcept {
+        constexpr int total_bits = static_cast<int>(sizeof(T) * 8);
+        uint64_t mask = (count >= total_bits) ? ~0ULL : ((1ULL << count) - 1);
+        return static_cast<T>((static_cast<uint64_t>(value) >> start) & mask);
+    }
+    constexpr void set_bits(int start, int count, uint64_t val) noexcept {
+        constexpr int total_bits = static_cast<int>(sizeof(T) * 8);
+        uint64_t mask = (count >= total_bits) ? ~0ULL : ((1ULL << count) - 1);
+        uint64_t v = static_cast<uint64_t>(value);
+        v = (v & ~(mask << start)) | ((val & mask) << start);
+        value = static_cast<T>(v);
+    }
+};
+
+
+using data8  = data<uint8_t>;
+using data16 = data<uint16_t>;
+using data32 = data<uint32_t>;
+using data64 = data<uint64_t>;
 
 template <typename T>
 struct frozenarray {
@@ -60,8 +98,8 @@ struct frozenarray {
     constexpr std::size_t size() const noexcept { return count; }
 };
 
-template <typename T, std::size_t MaxCapacity = 512>
 
+template <typename T, std::size_t MaxCapacity = 512>
 struct stackarray {
     T buffer[MaxCapacity]{};
     std::size_t count{0};
@@ -84,10 +122,10 @@ struct stackarray {
     constexpr void clear() noexcept { count = 0; }
 };
 
-using frozendata  = frozenarray<data>;
-using frozenbytes = frozenarray<uint8_t>;
-using dataarray   = stackarray<data,512>;
-using bytearray   = stackarray<uint8_t, 1024>;
+using frozendata  = frozenarray<data64>;
+using frozenbytes = frozenarray<data8>;
+using dataarray   = stackarray<data64, 512>;
+using bytearray   = stackarray<data8, 1024>;
 
 class FastWriter {
     static constexpr std::size_t BUF_SIZE = 1 << 16;
@@ -112,6 +150,17 @@ public:
     inline void put_char(char c) noexcept { ensure(1); buf[pos++] = c; }
     inline void put_nl() noexcept { ensure(1); buf[pos++] = '\n'; }
 
+    inline void write_stream(const char* s, char magic = STR_END) noexcept {
+        if (!s) [[unlikely]] return;
+        while (*s != magic) {
+            put_char(*s++);
+        }
+    }
+
+    inline void write_stream(data64 ptr, char magic = STR_END) noexcept {
+        write_stream(ptr.as_ptr(), magic);
+    }
+
     inline void write(std::string_view sv) noexcept {
         if (sv.size() >= BUF_SIZE) [[unlikely]] {
             flush();
@@ -123,7 +172,7 @@ public:
         pos += sv.size();
     }
 
-    inline void write(const char* s) noexcept { write(std::string_view{s}); }
+    inline void write(const char* s) noexcept { write_stream(s, '\0'); }
     inline void write(bool b) noexcept { write(b ? std::string_view{"True"} : std::string_view{"False"}); }
     inline void write(char c) noexcept { put_char(c); }
 
@@ -154,8 +203,10 @@ inline FastWriter& writer() noexcept {
 class FastReader {
     static constexpr std::size_t BUF_SIZE = 1 << 16;
     char buf[BUF_SIZE];
+    char line_buf[BUF_SIZE];
     std::size_t pos = 0;
     std::size_t len = 0;
+    std::size_t line_pos = 0;
 
     [[gnu::noinline]] bool refill() noexcept {
         writer().flush();
@@ -193,15 +244,19 @@ public:
         return neg ? -static_cast<int64_t>(val) : static_cast<int64_t>(val);
     }
 
-    inline std::string read_line() {
-        std::string line;
+    inline data64 read_stream(char magic = STR_END) noexcept {
+        if (line_pos > (BUF_SIZE - 4096)) [[unlikely]] line_pos = 0;
+        std::size_t start = line_pos;
+
         int c = next_char();
         while (c != -1 && c != '\n') {
-            line.push_back(static_cast<char>(c));
+            if (c != '\r' && line_pos < BUF_SIZE - 1) {
+                line_buf[line_pos++] = static_cast<char>(c);
+            }
             c = next_char();
         }
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        return line;
+        line_buf[line_pos++] = magic;
+        return data64::from_ptr(line_buf + start);
     }
 };
 
@@ -223,12 +278,12 @@ inline void print(const Args&... args) noexcept {
     w.put_nl();
 }
 
-inline std::string input(std::string_view prompt = {}) {
-    if (!prompt.empty()) {
-        writer().write(prompt);
+inline data64 input(data64 prompt = {}, char magic = STR_END) noexcept {
+    if (prompt.raw() != 0) {
+        writer().write_stream(prompt, magic);
         writer().flush();
     }
-    return reader().read_line();
+    return reader().read_stream(magic);
 }
 
 class flatmap {
@@ -276,7 +331,7 @@ public:
     }
     ~flatmap() { std::free(table); }
 
-    inline void set(data key, data val) {
+    inline void set(data64 key, data64 val) {
         uint64_t k = key.raw();
         uint64_t v = val.raw();
         if (k == 0) [[unlikely]] { has_zero = true; zero_val = v; return; }
@@ -291,14 +346,14 @@ public:
         ++count;
     }
 
-    inline data get(data key) const noexcept {
+    inline data64 get(data64 key) const noexcept {
         uint64_t k = key.raw();
-        if (k == 0) [[unlikely]] return data(has_zero ? zero_val : 0);
+        if (k == 0) [[unlikely]] return data64(has_zero ? zero_val : 0);
         std::size_t mask = cap - 1;
         std::size_t pos = static_cast<std::size_t>(hash64(k) & mask);
         while (true) {
             uint64_t tk = table[pos].key;
-            if (tk == k || tk == 0) return data(table[pos].val);
+            if (tk == k || tk == 0) return data64(table[pos].val);
             pos = (pos + 1) & mask;
         }
     }
