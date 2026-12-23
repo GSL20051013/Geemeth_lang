@@ -61,7 +61,6 @@ public:
                     indent_stack.push_back(spaces);
                     toks.push_back({Tok::Indent, "", 0});
                 } else if (spaces < indent_stack.back()) {
-                    // Emit ALL dedents before consuming any token on the dedented line
                     while (indent_stack.size() > 1 && indent_stack.back() > spaces) {
                         indent_stack.pop_back();
                         toks.push_back({Tok::Dedent, "", 0});
@@ -156,8 +155,8 @@ struct FuncContext {
 };
 
 class Compiler {
-    static constexpr uint8_t HW_VAR_REGS[5]  = { 12, 13, 14, 15, 5 }; // R12..R15, RBP
-    static constexpr uint8_t HW_TEMP_REGS[4] = { 8, 9, 10, 11 };     // R8..R11
+    static constexpr uint8_t HW_VAR_REGS[7]  = { 12, 13, 14, 15, 5, 6, 7 }; // R12..R15, RBP, RSI, RDI
+    static constexpr uint8_t HW_TEMP_REGS[4] = { 8, 9, 10, 11 };           // R8..R11
 
     std::vector<Token> toks;
     size_t cur{0};
@@ -177,10 +176,10 @@ class Compiler {
     std::vector<BytecodeLine>& lines() noexcept { return funcs[ctx().fn_id].lines; }
 
     static constexpr bool is_hw_slot(uint8_t s) noexcept {
-        return (s < 5) || (s >= 128 && s < 132);
+        return (s < 7) || (s >= 128 && s < 132);
     }
     static constexpr uint8_t slot_to_hw(uint8_t s) noexcept {
-        if (s < 5) return HW_VAR_REGS[s];
+        if (s < 7) return HW_VAR_REGS[s];
         return HW_TEMP_REGS[s - 128];
     }
 
@@ -206,7 +205,7 @@ class Compiler {
         return p;
     }
 
-    uint32_t emit(uint8_t op, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0) {
+    uint32_t emit(uint8_t op, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0) {
         uint32_t id = static_cast<uint32_t>(lines().size());
         BytecodeLine l{};
         l.line_id = id;
@@ -216,6 +215,7 @@ class Compiler {
         l.operands[1] = a1;
         l.operands[2] = a2;
         l.operands[3] = a3;
+        l.operands[4] = a4;
         lines().push_back(l);
         return id;
     }
@@ -266,7 +266,6 @@ class Compiler {
         }
     }
 
-    // Ranks variables by loop-weighted frequency so hottest variables occupy R12..RBP
     void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope) {
         std::unordered_map<std::string, uint64_t> scores;
         std::vector<bool> indent_is_loop;
@@ -388,7 +387,7 @@ public:
 
             pre_allocate_hot_vars(fctx, cur, false);
             ctx_stack.push_back(std::move(fctx));
-            for (uint8_t p = 0; p < pcount && p < 5; ++p) {
+            for (uint8_t p = 0; p < pcount && p < 7; ++p) {
                 emit(OP_LOAD_MEM, HW_VAR_REGS[p], p);
             }
             compile_block();
@@ -462,9 +461,7 @@ public:
             if (is_hw_slot(r_var)) {
                 emit(OP_ADD_RI8, slot_to_hw(r_var), 1);
             } else {
-                uint8_t tmp = as_hw(Val{r_var, false, 0}, 0);
-                emit(OP_ADD_RI8, tmp, 1);
-                emit(OP_STORE_MEM, r_var, tmp);
+                emit(OP_ADD_MEM_I8, r_var, 1);
             }
             vh = as_hw(Val{r_var, false, 0}, 0);
             sh = as_hw(Val{stop_slot, false, 0}, 1);
@@ -550,9 +547,8 @@ public:
             if (rhs.is_const) {
                 int64_t delta = is_sub ? -rhs.imm : rhs.imm;
                 if (delta >= -128 && delta <= 127) {
-                    uint8_t dh = as_hw(Val{dst, false, 0}, 0);
-                    emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(delta)));
-                    commit_dst(dst, dh);
+                    if (is_hw_slot(dst)) emit(OP_ADD_RI8, slot_to_hw(dst), static_cast<uint8_t>(static_cast<int8_t>(delta)));
+                    else emit(OP_ADD_MEM_I8, dst, static_cast<uint8_t>(static_cast<int8_t>(delta)));
                     return;
                 }
                 if (delta >= INT32_MIN && delta <= INT32_MAX) {
@@ -581,9 +577,9 @@ public:
         uint8_t op = lines()[line_idx].opcodes[0];
         if (op == OP_JMP) lines()[line_idx].operands[0] = target_line;
         else if (op == OP_TEST_JZ || op == OP_TEST_JNZ) lines()[line_idx].operands[1] = target_line;
+        else if (op == OP_MOD_Z_JMP || op == OP_MOD_NZ_JMP) lines()[line_idx].operands[4] = target_line;
         else lines()[line_idx].operands[2] = target_line;
     }
-
     uint32_t compile_cond_jump(bool jump_if_true, uint32_t target_line) {
         Val lhs = additive();
         Tok op = peek().type;
@@ -594,8 +590,35 @@ public:
             Val rhs = additive();
             if (peek().type != Tok::And && peek().type != Tok::Or) {
                 if (rhs.is_const && rhs.imm == 0 && (op == Tok::Eq || op == Tok::Ne)) {
-                    uint8_t lh = as_hw(lhs, 0);
                     bool test_nz = (op == Tok::Eq) ? !jump_if_true : jump_if_true;
+                    if (!lhs.is_const && is_hw_slot(lhs.slot) && !lines().empty()) {
+                        auto& prev = lines().back();
+                        if (prev.opcodes[0] == OP_MOD_CONST_U32 && prev.operands[0] == slot_to_hw(lhs.slot)) {
+                            uint64_t r_a = prev.operands[1];
+                            uint32_t C = static_cast<uint32_t>(prev.operands[2]);
+                            if ((C & 1u) == 1u && C >= 3u) {
+                                uint32_t inv = C;
+                                for (int k = 0; k < 4; ++k) inv *= 2u - C * inv;
+                                uint32_t max_q = 0xFFFFFFFFu / C;
+                                prev.opcodes[0] = test_nz ? OP_MOD_NZ_JMP : OP_MOD_Z_JMP;
+                                prev.operands[0] = r_a;
+                                prev.operands[1] = C;
+                                prev.operands[2] = inv;
+                                prev.operands[3] = max_q;
+                                prev.operands[4] = target_line;
+                                return static_cast<uint32_t>(lines().size() - 1);
+                            }
+                        } else if (prev.opcodes[0] == OP_MOD_POW2_U32 && prev.operands[0] == slot_to_hw(lhs.slot)) {
+                            uint64_t r_a = prev.operands[1];
+                            uint64_t mask = prev.operands[2];
+                            prev.opcodes[0] = test_nz ? OP_TEST_MASK_JNZ : OP_TEST_MASK_JZ;
+                            prev.operands[0] = r_a;
+                            prev.operands[1] = mask;
+                            prev.operands[2] = target_line;
+                            return static_cast<uint32_t>(lines().size() - 1);
+                        }
+                    }
+                    uint8_t lh = as_hw(lhs, 0);
                     return emit(test_nz ? OP_TEST_JNZ : OP_TEST_JZ, lh, target_line);
                 }
                 if (rhs.is_const && rhs.imm >= INT32_MIN && rhs.imm <= INT32_MAX) {
@@ -763,7 +786,6 @@ public:
         }
         return lhs;
     }
-
     Val multiplicative(int target_slot = -1) {
         bool has_op = (peek(1).type == Tok::Star || peek(1).type == Tok::Slash || peek(1).type == Tok::Percent);
         Val lhs = unary(has_op ? -1 : target_slot);
@@ -782,22 +804,43 @@ public:
 
             uint8_t dst = (!more && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
             if (op == Tok::Star) {
-                uint8_t lh = as_hw(lhs, 0);
-                uint8_t rh = as_hw(rhs, 1);
-                uint8_t dh = dst_hw(dst, 0);
-                bool aliased = (!rhs.is_const && dh == rh);
-                uint8_t work_hw = aliased ? 0 : dh;
-                if (work_hw != lh) emit(OP_MOV_RR, work_hw, lh);
-                emit(OP_MUL_RR, work_hw, rh);
-                if (aliased && is_hw_slot(dst)) emit(OP_MOV_RR, dh, work_hw);
-                else commit_dst(dst, work_hw);
-            } else if (rhs.is_const && rhs.imm >= 2 && rhs.imm <= INT32_MAX) {
+                if (rhs.is_const && rhs.imm >= INT32_MIN && rhs.imm <= INT32_MAX) {
+                    uint8_t lh = as_hw(lhs, 0);
+                    uint8_t dh = dst_hw(dst, 0);
+                    emit(OP_MUL_RI32, dh, lh, static_cast<uint32_t>(static_cast<int32_t>(rhs.imm)));
+                    commit_dst(dst, dh);
+                } else {
+                    uint8_t lh = as_hw(lhs, 0);
+                    uint8_t rh = as_hw(rhs, 1);
+                    uint8_t dh = dst_hw(dst, 0);
+                    bool aliased = (!rhs.is_const && dh == rh);
+                    uint8_t work_hw = aliased ? 0 : dh;
+                    if (work_hw != lh) emit(OP_MOV_RR, work_hw, lh);
+                    emit(OP_MUL_RR, work_hw, rh);
+                    if (aliased && is_hw_slot(dst)) emit(OP_MOV_RR, dh, work_hw);
+                    else commit_dst(dst, work_hw);
+                }
+            } else if (op == Tok::Percent && rhs.is_const && rhs.imm >= 2 && rhs.imm < (1LL << 30) &&
+                       (static_cast<uint32_t>(rhs.imm) & (static_cast<uint32_t>(rhs.imm) - 1)) == 0) {
                 uint32_t C = static_cast<uint32_t>(rhs.imm);
-                uint64_t M = (UINT64_MAX / static_cast<uint64_t>(C)) + 1ULL;
-                uint8_t lh = as_hw(lhs, 0);
+                uint8_t lh = as_hw(lhs, 1);
                 uint8_t dh = dst_hw(dst, 1);
-                emit(op == Tok::Slash ? OP_DIV_CONST_U32 : OP_MOD_CONST_U32, dh, lh, C, M);
+                emit(OP_MOD_POW2_U32, dh, lh, C - 1u, C);
                 commit_dst(dst, dh);
+            } else if (rhs.is_const && rhs.imm >= 3 && rhs.imm < (1LL << 30) &&
+                       (static_cast<uint32_t>(rhs.imm) & (static_cast<uint32_t>(rhs.imm) - 1)) != 0) {
+                uint32_t C = static_cast<uint32_t>(rhs.imm);
+                uint32_t s = static_cast<uint32_t>(std::bit_width(C) - 1);
+                uint32_t k = 32u + s;
+                uint32_t M32 = static_cast<uint32_t>(((1ULL << k) + C - 1ULL) / C);
+                uint8_t lh = as_hw(lhs, 1);
+                uint8_t dh = dst_hw(dst, 1);
+                if (op == Tok::Percent && dh == lh && is_hw_slot(dst)) {
+                    emit(OP_MOD_CONST_INPLACE, lh, C, M32, k);
+                } else {
+                    emit(op == Tok::Slash ? OP_DIV_CONST_U32 : OP_MOD_CONST_U32, dh, lh, C, M32, k);
+                    commit_dst(dst, dh);
+                }
             } else {
                 uint8_t lh = as_hw(lhs, 0);
                 uint8_t rh = as_hw(rhs, 1);
