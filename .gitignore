@@ -1,0 +1,3 @@
+# Ignore everything starting with test or Test
+test*
+Test*
