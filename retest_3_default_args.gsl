@@ -1,4 +1,0 @@
-def greet(name="world"):
-    print("hi", name)
-greet()
-greet("Geemeth")
