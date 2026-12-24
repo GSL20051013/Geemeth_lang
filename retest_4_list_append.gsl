@@ -1,0 +1,3 @@
+nums = [1, 2]
+nums.append(3)
+print("len:", len(nums), "last:", nums[2])

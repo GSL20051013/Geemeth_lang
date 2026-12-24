@@ -1,5 +1,6 @@
 #include "frontend_stmt.hpp"
 #include "frontend_expr.hpp"
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -21,11 +22,14 @@ int main(int argc, char** argv) {
     std::stringstream ss;
     ss << file.rdbuf();
 
+    std::string base_dir = std::filesystem::path(argv[1]).parent_path().string();
+    if (base_dir.empty()) base_dir = ".";
+
     Lexer lexer(ss.str());
     auto tokens = lexer.tokenize();
 
     ExecutionEngine engine;
-    Compiler compiler(std::move(tokens));
+    Compiler compiler(std::move(tokens), base_dir);
     compiler.compile(engine);
 
     alignas(64) static int64_t stack[65536] = {0};

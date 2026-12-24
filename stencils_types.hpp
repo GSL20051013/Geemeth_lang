@@ -106,7 +106,6 @@ enum Opcode : uint8_t {
     OP_CALL_I64_2,
     OP_RET_VAL,
     OP_RET_VOID,
-    // 65..88
     OP_FADD_RR,
     OP_FSUB_RR,
     OP_FMUL_RR,
@@ -131,7 +130,6 @@ enum Opcode : uint8_t {
     OP_FSET_GE,
     OP_STR8_GET,
     OP_CALL_I64_1,
-    // 89..97
     OP_ADD3_RR,
     OP_DIV_CONST_U32_FAST,
     OP_MOD_CONST_U32_FAST,
@@ -141,7 +139,6 @@ enum Opcode : uint8_t {
     OP_MOD_NZ_JMP_FAST,
     OP_PTR_ARR_GET,
     OP_PTR_ARR_SET,
-    // 98..126
     OP_XMOV_RR,
     OP_XADD_RR,
     OP_XSUB_RR,
@@ -171,7 +168,6 @@ enum Opcode : uint8_t {
     OP_XSET_GT,
     OP_XSET_GE,
     OP_XRET_VAL,
-    // 127..129: 3-Arg Bridge + Bounds-Checked Array Access
     OP_CALL_I64_3,
     OP_ARR_GET_CHK,
     OP_ARR_SET_CHK

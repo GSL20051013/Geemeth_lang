@@ -9,7 +9,7 @@
 namespace Geemeth {
 
 enum FieldKind : uint8_t { FLD_WORD = 0, FLD_BIT = 1, FLD_PBIT_ARR = 2, FLD_ARR = 3 };
-enum ValType   : uint8_t { TY_INT = 0, TY_FLOAT = 1, TY_STR8 = 2, TY_STR = 3, TY_LIST = 4, TY_DICT = 5 };
+enum ValType   : uint8_t { TY_INT = 0, TY_FLOAT = 1, TY_STR8 = 2, TY_STR = 3, TY_LIST = 4, TY_DICT = 5, TY_BOOL = 6, TY_NONE = 7 };
 
 struct ClassField {
     std::string name;
@@ -31,7 +31,9 @@ struct ClassMethod {
 
 struct ClassInfo {
     std::string name;
-    uint8_t     total_slots{0};
+    int         parent_cls{-1};
+    bool        is_struct{false};
+    uint8_t     total_slots{1}; // slot 0 reserved for lazy FlatMap* __dict__ on normal classes
     uint8_t     next_pack_bit{0};
     int16_t     cur_pack_slot{-1};
     uint16_t    total_struct_bits{0};
@@ -58,6 +60,14 @@ struct Val {
     bool    is_xmm{false};
 };
 
+struct ParamInfo {
+    std::string name;
+    ValType     type{TY_INT};
+    int         cls_idx{-1};
+    bool        has_default{false};
+    Val         default_val{};
+};
+
 struct UnrolledDictEntry {
     uint8_t slot{0};
     ValType type{TY_INT};
@@ -71,6 +81,17 @@ struct UnrolledDict {
     bool    len_known{true};
 };
 
+struct ModuleInfo {
+    std::string name;
+    bool        is_native{false};
+    int64_t*    mod_ctx{nullptr};
+    std::unordered_map<std::string, size_t>  funcs;
+    std::unordered_map<std::string, int>     classes;
+    std::unordered_map<std::string, uint8_t> var_slots;
+    std::unordered_map<std::string, ValType> var_types;
+    std::unordered_map<std::string, int>     var_cls;
+};
+
 struct FuncContext {
     size_t fn_id{0};
     int    self_cls{-1};
@@ -81,8 +102,10 @@ struct FuncContext {
     std::unordered_map<std::string, ValType> var_types;
     std::unordered_map<std::string, ValType> dict_val_types;
     std::unordered_map<std::string, ValType> dict_key_types;
+    std::unordered_map<std::string, ValType> list_elem_types;
+    std::unordered_map<std::string, int>     list_elem_cls;
     std::unordered_map<std::string, UnrolledDict> unrolled_dicts;
-    std::unordered_map<std::string, std::string>  bounded_arr_var; // loop_var -> arr_name when 0 <= i < len(arr)
+    std::unordered_map<std::string, std::string>  bounded_arr_var;
     std::array<bool, 192> slot_u31{};
     uint8_t next_var_slot{0};
     uint8_t min_spill_slot{7};

@@ -147,12 +147,8 @@ inline void Compiler::compile_pfor_worker(size_t body_pos, const std::string& lo
         bool is_flt = ctx().var_types.count(cname) && ctx().var_types[cname] == TY_FLOAT;
         if (is_flt) {
             auto [xs, is_xr] = get_xmm_var(cname);
-            if (is_xr) {
-                emit(OP_XSTORE_MEM, static_cast<uint64_t>(PFOR_DESC_BASE + 6 + c), xs);
-            } else {
-                emit(OP_XLOAD_MEM, 0, xs);
-                emit(OP_XSTORE_MEM, static_cast<uint64_t>(PFOR_DESC_BASE + 6 + c), 0);
-            }
+            if (is_xr) emit(OP_XSTORE_MEM, static_cast<uint64_t>(PFOR_DESC_BASE + 6 + c), xs);
+            else { emit(OP_XLOAD_MEM, 0, xs); emit(OP_XSTORE_MEM, static_cast<uint64_t>(PFOR_DESC_BASE + 6 + c), 0); }
         } else {
             uint8_t cs = ctx().var_slots[cname];
             uint8_t ch = as_hw(Val{cs, false, 0}, 0);
@@ -176,13 +172,8 @@ inline void Compiler::compile_pfor_worker(size_t body_pos, const std::string& lo
         if (is_flt) {
             auto [xs, is_xr] = get_xmm_var(rname);
             emit(OP_XLOAD_MEM, 0, desc_off);
-            if (is_xr) {
-                emit(OP_XADD_RR, xs, 0);
-            } else {
-                emit(OP_XLOAD_MEM, 1, xs);
-                emit(OP_XADD_RR, 1, 0);
-                emit(OP_XSTORE_MEM, xs, 1);
-            }
+            if (is_xr) emit(OP_XADD_RR, xs, 0);
+            else { emit(OP_XLOAD_MEM, 1, xs); emit(OP_XADD_RR, 1, 0); emit(OP_XSTORE_MEM, xs, 1); }
         } else {
             uint8_t rslot = ctx().var_slots[rname];
             ctx().slot_u31[rslot] = false;
@@ -323,11 +314,138 @@ inline void Compiler::statement() {
     if (t == Tok::Class) { compile_class(); return; }
     if (t == Tok::Def)   { compile_def(-1); return; }
 
+    if (match(Tok::Import)) {
+        do {
+            std::string mname = advance().text;
+            std::string alias = mname;
+            if (match(Tok::As)) alias = advance().text;
+            if (mname == "math" || mname == "time" || mname == "random" || mname == "sys") {
+                module_aliases[alias] = ensure_native_module(mname);
+            } else {
+                int mi = load_user_module(mname);
+                if (mi >= 0) module_aliases[alias] = static_cast<size_t>(mi);
+            }
+        } while (match(Tok::Comma));
+        return;
+    }
+
+    if (match(Tok::From)) {
+        std::string mname = advance().text;
+        match(Tok::Import);
+        int mi_idx = -1;
+        if (mname == "math" || mname == "time" || mname == "random" || mname == "sys") {
+            mi_idx = static_cast<int>(ensure_native_module(mname));
+        } else {
+            mi_idx = load_user_module(mname);
+        }
+        if (match(Tok::Star)) {
+            if (mi_idx >= 0) {
+                const auto& mi = modules[mi_idx];
+                if (mi.is_native) {
+                    if (mname == "math") {
+                        for (const char* s : {"sqrt","sin","cos","tan","asin","acos","atan","atan2","log","log10","exp","pow","floor","ceil","fabs","pi","e","tau"})
+                            imported_symbols[s] = {static_cast<size_t>(mi_idx), s};
+                    } else if (mname == "time") {
+                        for (const char* s : {"time","perf_counter","sleep"})
+                            imported_symbols[s] = {static_cast<size_t>(mi_idx), s};
+                    } else if (mname == "random") {
+                        for (const char* s : {"random","randint","seed"})
+                            imported_symbols[s] = {static_cast<size_t>(mi_idx), s};
+                    } else if (mname == "sys") {
+                        imported_symbols["exit"] = {static_cast<size_t>(mi_idx), "exit"};
+                    }
+                } else {
+                    for (const auto& [fn, fid] : mi.funcs) {
+                        func_ids[fn] = fid;
+                    }
+                    for (const auto& [cn, ci] : mi.classes) {
+                        class_aliases[cn] = ci;
+                    }
+                    for (const auto& [vn, vslot] : mi.var_slots) {
+                        if (vn == "__name__") continue;
+                        uint8_t ds = get_var(vn);
+                        ctx().var_defined.insert(vn);
+                        ValType vt = mi.var_types.count(vn) ? mi.var_types.at(vn) : TY_INT;
+                        ctx().var_types[vn] = vt;
+                        if (mi.var_cls.count(vn)) ctx().var_cls[vn] = mi.var_cls.at(vn);
+                        uint8_t ph = as_hw(Val{0, true, reinterpret_cast<int64_t>(mi.mod_ctx)}, 1);
+                        if (vt == TY_FLOAT) {
+                            auto [xs, is_xr] = get_xmm_var(vn);
+                            uint8_t dh = dst_hw(alloc_temp(), 0);
+                            emit(OP_LOAD_PTR_OFF, dh, ph, vslot);
+                            emit(OP_GP2X, is_xr ? xs : 0, dh);
+                            if (!is_xr) emit(OP_XSTORE_MEM, xs, 0);
+                        } else {
+                            uint8_t dh = dst_hw(ds, 0);
+                            emit(OP_LOAD_PTR_OFF, dh, ph, vslot);
+                            commit_dst(ds, dh);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        do {
+            std::string sym = advance().text;
+            std::string alias = sym;
+            if (match(Tok::As)) alias = advance().text;
+            if (mi_idx >= 0) {
+                const auto& mi = modules[mi_idx];
+                if (mi.is_native) {
+                    imported_symbols[alias] = {static_cast<size_t>(mi_idx), sym};
+                } else {
+                    if (mi.funcs.count(sym)) func_ids[alias] = mi.funcs.at(sym);
+                    else if (mi.classes.count(sym)) class_aliases[alias] = mi.classes.at(sym);
+                    else if (mi.var_slots.count(sym)) {
+                        uint8_t vslot = mi.var_slots.at(sym);
+                        uint8_t ds = get_var(alias);
+                        ctx().var_defined.insert(alias);
+                        ValType vt = mi.var_types.count(sym) ? mi.var_types.at(sym) : TY_INT;
+                        ctx().var_types[alias] = vt;
+                        if (mi.var_cls.count(sym)) ctx().var_cls[alias] = mi.var_cls.at(sym);
+                        uint8_t ph = as_hw(Val{0, true, reinterpret_cast<int64_t>(mi.mod_ctx)}, 1);
+                        if (vt == TY_FLOAT) {
+                            auto [xs, is_xr] = get_xmm_var(alias);
+                            uint8_t dh = dst_hw(alloc_temp(), 0);
+                            emit(OP_LOAD_PTR_OFF, dh, ph, vslot);
+                            emit(OP_GP2X, is_xr ? xs : 0, dh);
+                            if (!is_xr) emit(OP_XSTORE_MEM, xs, 0);
+                        } else {
+                            uint8_t dh = dst_hw(ds, 0);
+                            emit(OP_LOAD_PTR_OFF, dh, ph, vslot);
+                            commit_dst(ds, dh);
+                        }
+                    }
+                }
+            }
+        } while (match(Tok::Comma));
+        return;
+    }
+
     if (match(Tok::Return)) {
         if (peek().type == Tok::Newline || peek().type == Tok::Dedent || peek().type == Tok::Eof) {
             emit(OP_RET_VOID);
         } else {
             Val r = expr();
+            if (match(Tok::Comma)) {
+                std::vector<Val> elems{r};
+                do { elems.push_back(expr()); } while (match(Tok::Comma));
+                uint8_t dst = alloc_temp();
+                uint8_t dh = dst_hw(dst, 0);
+                uint8_t ch = as_hw(Val{0, true, static_cast<int64_t>(elems.size())}, 1);
+                uint8_t zh = as_hw(Val{0, true, 0}, 2);
+                emit(OP_CALL_I64_2, dh, ch, zh, reinterpret_cast<uint64_t>(&gsl_bridge_alloc_list));
+                commit_dst(dst, dh);
+                for (size_t i = 0; i < elems.size(); ++i) {
+                    uint8_t ah = as_hw(Val{dst, false, 0}, 0);
+                    uint8_t ih = as_hw(Val{0, true, static_cast<int64_t>(i)}, 1);
+                    uint8_t vh = as_hw(elems[i], 2);
+                    emit(OP_ARR_SET, ah, ih, vh);
+                }
+                uint8_t rh = as_hw(Val{dst, false, 0}, 0);
+                emit(OP_RET_VAL, rh);
+                return;
+            }
             if (r.type == TY_FLOAT) {
                 uint8_t xr = as_xmm(r, 0);
                 emit(OP_XRET_VAL, xr);
@@ -378,6 +496,98 @@ inline void Compiler::statement() {
     if (t == Tok::For || t == Tok::PFor) {
         bool explicit_pfor = (advance().type == Tok::PFor);
         std::string var_name = advance().text;
+
+        // Check `for idx, val in enumerate(seq):`
+        if (match(Tok::Comma)) {
+            std::string val_name = advance().text;
+            uint8_t r_idx = get_var(var_name);
+            uint8_t r_val = get_var(val_name);
+            ctx().var_defined.insert(var_name);
+            ctx().var_defined.insert(val_name);
+            ctx().var_types[var_name] = TY_INT;
+            match(Tok::In);
+            if (peek().type == Tok::Ident && peek().text == "enumerate") {
+                advance();
+                match(Tok::LParen);
+            }
+            Val iter_v = expr();
+            std::string iter_name = last_expr_ident;
+            if (toks[cur].type == Tok::RParen) advance();
+            match(Tok::Colon);
+
+            ValType elem_ty = TY_INT;
+            int elem_cls = -1;
+            if (iter_v.type == TY_STR) {
+                uint8_t tmp = alloc_temp(); uint8_t dh = dst_hw(tmp, 0);
+                uint8_t ah = as_hw(iter_v, 1);
+                emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(&gsl_bridge_str_chars));
+                commit_dst(tmp, dh); iter_v = Val{tmp, false, 0, -1, TY_LIST}; elem_ty = TY_STR8;
+            } else if (iter_v.type == TY_STR8) {
+                uint8_t tmp = alloc_temp(); uint8_t dh = dst_hw(tmp, 0);
+                uint8_t ah = as_hw(iter_v, 1);
+                emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(&gsl_bridge_str8_chars));
+                commit_dst(tmp, dh); iter_v = Val{tmp, false, 0, -1, TY_LIST}; elem_ty = TY_STR8;
+            } else if (!iter_name.empty()) {
+                if (ctx().list_elem_types.count(iter_name)) elem_ty = ctx().list_elem_types[iter_name];
+                if (ctx().list_elem_cls.count(iter_name))   elem_cls = ctx().list_elem_cls[iter_name];
+            }
+            ctx().var_types[val_name] = elem_ty;
+            if (elem_cls >= 0) ctx().var_cls[val_name] = elem_cls;
+
+            uint8_t arr_slot = alloc_hidden_slot();
+            uint8_t len_slot = alloc_hidden_slot();
+            store_val_to_slot(arr_slot, iter_v);
+            store_val_to_slot(r_idx, Val{0, true, 0});
+            uint8_t ah_len = as_hw(Val{arr_slot, false, 0}, 1);
+            uint8_t lh_len = dst_hw(len_slot, 0);
+            emit(OP_LEN_ARR, lh_len, ah_len);
+            commit_dst(len_slot, lh_len);
+
+            uint8_t ih_cmp = as_hw(Val{r_idx, false, 0}, 0);
+            uint8_t lh_cmp = as_hw(Val{len_slot, false, 0}, 1);
+            uint32_t entry_guard = emit(OP_CMP_JGE, ih_cmp, lh_cmp, 0);
+
+            uint32_t loop_body = static_cast<uint32_t>(lines().size());
+            uint8_t ah_get = as_hw(Val{arr_slot, false, 0}, 0);
+            uint8_t ih_get = as_hw(Val{r_idx, false, 0}, 1);
+            uint8_t vh_get = dst_hw(r_val, 0);
+            emit(OP_ARR_GET, vh_get, ah_get, ih_get);
+            if (elem_ty == TY_FLOAT) {
+                auto [xs, is_xr] = get_xmm_var(val_name);
+                emit(OP_GP2X, is_xr ? xs : 0, vh_get);
+                if (!is_xr) emit(OP_XSTORE_MEM, xs, 0);
+            } else {
+                commit_dst(r_val, vh_get);
+            }
+
+            size_t break_mark = ctx().break_stack.size();
+            size_t cont_mark  = ctx().continue_stack.size();
+            compile_block();
+
+            uint32_t cont_target = static_cast<uint32_t>(lines().size());
+            while (ctx().continue_stack.size() > cont_mark) {
+                patch_jump_target(ctx().continue_stack.back(), cont_target);
+                ctx().continue_stack.pop_back();
+            }
+
+            if (is_hw_slot(r_idx)) emit(OP_ADD_RI8, slot_to_hw(r_idx), 1);
+            else emit(OP_ADD_MEM_I8, r_idx, 1);
+
+            uint8_t ih_back = as_hw(Val{r_idx, false, 0}, 0);
+            uint8_t lh_back = as_hw(Val{len_slot, false, 0}, 1);
+            emit(OP_CMP_JL, ih_back, lh_back, loop_body);
+
+            uint32_t exit_line = static_cast<uint32_t>(lines().size());
+            patch_jump_target(entry_guard, exit_line);
+            while (ctx().break_stack.size() > break_mark) {
+                patch_jump_target(ctx().break_stack.back(), exit_line);
+                ctx().break_stack.pop_back();
+            }
+            free_hidden_slot(len_slot);
+            free_hidden_slot(arr_slot);
+            return;
+        }
+
         uint8_t r_var = get_var(var_name);
         ctx().var_defined.insert(var_name);
         match(Tok::In);
@@ -388,12 +598,14 @@ inline void Compiler::statement() {
             Val e1 = expr();
             Val start_val{0, true, 0, -1, TY_INT, true};
             Val stop_val;
+            Val step_val{0, true, 1, -1, TY_INT, true};
             std::string stop_len_arr;
             if (match(Tok::Comma)) {
                 start_val = e1;
                 last_len_ident.clear();
                 stop_val = expr();
                 stop_len_arr = last_len_ident;
+                if (match(Tok::Comma)) step_val = expr();
             } else {
                 stop_val = e1;
                 stop_len_arr = last_len_ident;
@@ -401,10 +613,11 @@ inline void Compiler::statement() {
             match(Tok::RParen); match(Tok::Colon);
             ctx().var_types[var_name] = TY_INT;
 
-            bool loop_u31 = start_val.u31 && stop_val.u31;
+            bool step_is_one = (step_val.is_const && step_val.imm == 1);
+            bool loop_u31 = start_val.u31 && stop_val.u31 && step_is_one;
             bool triv_small = (start_val.is_const && stop_val.is_const && (stop_val.imm - start_val.imm) < 4096);
 
-            if (explicit_pfor || !triv_small) {
+            if (step_is_one && (explicit_pfor || !triv_small)) {
                 std::vector<std::string> captures, reductions;
                 size_t body_end = 0;
                 if (analyze_for_parallel(cur, var_name, explicit_pfor, captures, reductions, body_end)) {
@@ -416,22 +629,28 @@ inline void Compiler::statement() {
             store_val_to_slot(r_var, start_val);
             invalidate_u31_in_block(cur, var_name);
             ctx().slot_u31[r_var] = loop_u31;
-            if (!stop_len_arr.empty() && start_val.is_const && start_val.imm == 0) {
+            if (step_is_one && !stop_len_arr.empty() && start_val.is_const && start_val.imm == 0) {
                 ctx().bounded_arr_var[var_name] = stop_len_arr;
             }
 
+            bool neg_step = (step_val.is_const && step_val.imm < 0);
             bool const_stop = (stop_val.is_const && stop_val.imm >= INT32_MIN && stop_val.imm <= INT32_MAX);
-            uint8_t stop_slot = 0;
+            uint8_t stop_slot = 0, step_slot = 0;
             uint32_t entry_guard = 0;
             if (const_stop) {
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
-                entry_guard = emit(OP_CMP_RI_JGE, vh, static_cast<uint32_t>(static_cast<int32_t>(stop_val.imm)), 0);
+                entry_guard = emit(neg_step ? OP_CMP_RI_JLE : OP_CMP_RI_JGE, vh,
+                                   static_cast<uint32_t>(static_cast<int32_t>(stop_val.imm)), 0);
             } else {
                 stop_slot = alloc_hidden_slot();
                 store_val_to_slot(stop_slot, stop_val);
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
                 uint8_t sh = as_hw(Val{stop_slot, false, 0}, 1);
-                entry_guard = emit(OP_CMP_JGE, vh, sh, 0);
+                entry_guard = emit(neg_step ? OP_CMP_JLE : OP_CMP_JGE, vh, sh, 0);
+            }
+            if (!step_val.is_const) {
+                step_slot = alloc_hidden_slot();
+                store_val_to_slot(step_slot, step_val);
             }
 
             uint32_t loop_body = static_cast<uint32_t>(lines().size());
@@ -446,18 +665,27 @@ inline void Compiler::statement() {
                 ctx().continue_stack.pop_back();
             }
 
-            if (is_hw_slot(r_var)) emit(OP_ADD_RI8, slot_to_hw(r_var), 1);
-            else emit(OP_ADD_MEM_I8, r_var, 1);
+            if (step_val.is_const && step_val.imm >= -128 && step_val.imm <= 127) {
+                if (is_hw_slot(r_var)) emit(OP_ADD_RI8, slot_to_hw(r_var), static_cast<uint8_t>(static_cast<int8_t>(step_val.imm)));
+                else emit(OP_ADD_MEM_I8, r_var, static_cast<uint8_t>(static_cast<int8_t>(step_val.imm)));
+            } else {
+                uint8_t dh = as_hw(Val{r_var, false, 0}, 0);
+                uint8_t sh = step_val.is_const ? as_hw(step_val, 1) : as_hw(Val{step_slot, false, 0}, 1);
+                emit(OP_ADD_RR, dh, sh);
+                commit_dst(r_var, dh);
+            }
 
             if (const_stop) {
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
-                emit(OP_CMP_RI_JL, vh, static_cast<uint32_t>(static_cast<int32_t>(stop_val.imm)), loop_body);
+                emit(neg_step ? OP_CMP_RI_JG : OP_CMP_RI_JL, vh,
+                     static_cast<uint32_t>(static_cast<int32_t>(stop_val.imm)), loop_body);
             } else {
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
                 uint8_t sh = as_hw(Val{stop_slot, false, 0}, 1);
-                emit(OP_CMP_JL, vh, sh, loop_body);
+                emit(neg_step ? OP_CMP_JG : OP_CMP_JL, vh, sh, loop_body);
                 free_hidden_slot(stop_slot);
             }
+            if (!step_val.is_const) free_hidden_slot(step_slot);
 
             uint32_t exit_line = static_cast<uint32_t>(lines().size());
             patch_jump_target(entry_guard, exit_line);
@@ -475,6 +703,7 @@ inline void Compiler::statement() {
         match(Tok::Colon);
 
         ValType elem_ty = TY_INT;
+        int elem_cls = -1;
         if (iter_v.type == TY_DICT) {
             uint8_t tmp = alloc_temp();
             uint8_t dh = dst_hw(tmp, 0);
@@ -501,9 +730,14 @@ inline void Compiler::statement() {
             commit_dst(tmp, dh);
             iter_v = Val{tmp, false, 0, -1, TY_LIST};
             elem_ty = TY_STR8;
+        } else if (!iter_name.empty()) {
+            if (ctx().list_elem_types.count(iter_name)) elem_ty = ctx().list_elem_types[iter_name];
+            if (ctx().list_elem_cls.count(iter_name))   elem_cls = ctx().list_elem_cls[iter_name];
         }
 
         ctx().var_types[var_name] = elem_ty;
+        if (elem_cls >= 0) ctx().var_cls[var_name] = elem_cls;
+
         uint8_t arr_slot = alloc_hidden_slot();
         uint8_t idx_slot = alloc_hidden_slot();
         uint8_t len_slot = alloc_hidden_slot();
@@ -525,7 +759,13 @@ inline void Compiler::statement() {
         uint8_t ih_get = as_hw(Val{idx_slot, false, 0}, 1);
         uint8_t vh_get = dst_hw(r_var, 0);
         emit(OP_ARR_GET, vh_get, ah_get, ih_get);
-        commit_dst(r_var, vh_get);
+        if (elem_ty == TY_FLOAT) {
+            auto [xs, is_xr] = get_xmm_var(var_name);
+            emit(OP_GP2X, is_xr ? xs : 0, vh_get);
+            if (!is_xr) emit(OP_XSTORE_MEM, xs, 0);
+        } else {
+            commit_dst(r_var, vh_get);
+        }
 
         invalidate_u31_in_block(cur, var_name);
         ctx().slot_u31[r_var] = false;
@@ -600,7 +840,15 @@ inline void Compiler::statement() {
     if (match(Tok::Print)) {
         match(Tok::LParen);
         bool first = true;
+        std::string end_str = "\n";
         while (peek().type != Tok::RParen && peek().type != Tok::Eof) {
+            if (peek().type == Tok::Ident && peek().text == "end" && peek(1).type == Tok::Assign) {
+                advance(); advance();
+                if (peek().type == Tok::StrLit) end_str = advance().text;
+                else expr();
+                match(Tok::Comma);
+                continue;
+            }
             if (!first) emit(OP_CALL_VOID, reinterpret_cast<uint64_t>(&gsl_bridge_print_sp));
             first = false;
             if (peek().type == Tok::StrLit &&
@@ -619,22 +867,87 @@ inline void Compiler::statement() {
                     uint8_t xr = as_xmm(v, 0);
                     emit(OP_X2GP, 0, xr);
                     emit(OP_PRINT_I64, 0, reinterpret_cast<uint64_t>(&gsl_bridge_print_f64));
+                } else if (v.type == TY_NONE) {
+                    emit(OP_CALL_VOID, reinterpret_cast<uint64_t>(&gsl_bridge_print_none));
                 } else {
                     uint8_t vh = as_hw(v, 0);
-                    if (v.type == TY_STR8) {
-                        emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_str8));
-                    } else if (v.type == TY_STR) {
-                        emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_str_arr));
-                    } else {
-                        emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_i64));
-                    }
+                    if (v.type == TY_BOOL)      emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_bool));
+                    else if (v.type == TY_STR8) emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_str8));
+                    else if (v.type == TY_STR)  emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_str_arr));
+                    else if (v.type == TY_LIST) emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_list));
+                    else if (v.type == TY_DICT) emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_dict));
+                    else                        emit(OP_PRINT_I64, vh, reinterpret_cast<uint64_t>(&gsl_bridge_print_i64));
                 }
             }
             match(Tok::Comma);
         }
         match(Tok::RParen);
-        emit(OP_CALL_VOID, reinterpret_cast<uint64_t>(&gsl_bridge_print_nl));
+        if (end_str == "\n") {
+            emit(OP_CALL_VOID, reinterpret_cast<uint64_t>(&gsl_bridge_print_nl));
+        } else if (!end_str.empty()) {
+            const char* ep = intern_str(end_str);
+            emit(OP_PRINT_STR, reinterpret_cast<uint64_t>(ep), reinterpret_cast<uint64_t>(&gsl_bridge_print_str));
+        }
         return;
+    }
+
+    // Tuple assignment: a, b = ...
+    if (t == Tok::Ident && peek(1).type == Tok::Comma) {
+        std::vector<std::string> targets;
+        targets.push_back(advance().text);
+        while (match(Tok::Comma)) {
+            if (peek().type == Tok::Ident) targets.push_back(advance().text);
+        }
+        if (match(Tok::Assign)) {
+            std::vector<Val> rhs_vals;
+            rhs_vals.push_back(expr());
+            while (match(Tok::Comma)) rhs_vals.push_back(expr());
+
+            if (rhs_vals.size() == 1 && targets.size() > 1) {
+                Val tup = rhs_vals[0];
+                for (size_t k = 0; k < targets.size(); ++k) {
+                    const std::string& nm = targets[k];
+                    ctx().var_defined.insert(nm);
+                    uint8_t ds = get_var(nm);
+                    ctx().var_types[nm] = TY_INT;
+                    uint8_t ah = as_hw(tup, 0);
+                    uint8_t ih = as_hw(Val{0, true, static_cast<int64_t>(k)}, 1);
+                    uint8_t dh = dst_hw(ds, 0);
+                    emit(OP_ARR_GET_CHK, dh, ah, ih);
+                    commit_dst(ds, dh);
+                }
+            } else {
+                // Evaluate into temp slots first so `a, b = b, a` works safely
+                std::vector<uint8_t> tmp_slots;
+                for (size_t k = 0; k < targets.size() && k < rhs_vals.size(); ++k) {
+                    if (rhs_vals[k].type == TY_FLOAT) {
+                        uint8_t tx = alloc_xtemp();
+                        store_xmm_val(tx, true, rhs_vals[k]);
+                        tmp_slots.push_back(tx);
+                    } else {
+                        uint8_t ts = alloc_hidden_slot();
+                        store_val_to_slot(ts, rhs_vals[k]);
+                        tmp_slots.push_back(ts);
+                    }
+                }
+                for (size_t k = 0; k < targets.size() && k < tmp_slots.size(); ++k) {
+                    const std::string& nm = targets[k];
+                    ctx().var_defined.insert(nm);
+                    const Val& rv = rhs_vals[k];
+                    ctx().var_types[nm] = rv.type;
+                    if (rv.cls_idx >= 0) ctx().var_cls[nm] = rv.cls_idx;
+                    if (rv.type == TY_FLOAT) {
+                        auto [xs, is_xr] = get_xmm_var(nm);
+                        store_xmm_val(xs, is_xr, Val{tmp_slots[k], false, 0, -1, TY_FLOAT, false, true});
+                    } else {
+                        uint8_t ds = get_var(nm);
+                        store_val_to_slot(ds, Val{tmp_slots[k], false, 0, rv.cls_idx, rv.type, rv.u31});
+                        free_hidden_slot(tmp_slots[k]);
+                    }
+                }
+            }
+            return;
+        }
     }
 
     if (t == Tok::Ident) {
@@ -642,7 +955,6 @@ inline void Compiler::statement() {
             std::string name = advance().text;
             if (!ctx().var_defined.count(name)) warn_undefined_var(name);
 
-            // Check unrolled dict constant-key write
             if (ctx().unrolled_dicts.count(name)) {
                 match(Tok::LBracket);
                 size_t ki = cur;
@@ -674,13 +986,8 @@ inline void Compiler::statement() {
                     Val rhs = expr();
                     if (ent.type == TY_FLOAT || rhs.type == TY_FLOAT) {
                         uint8_t rx = as_xmm(rhs, 1);
-                        if (ent.is_xmm) {
-                            emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, ent.slot, rx);
-                        } else {
-                            emit(OP_XLOAD_MEM, 0, ent.slot);
-                            emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, 0, rx);
-                            emit(OP_XSTORE_MEM, ent.slot, 0);
-                        }
+                        if (ent.is_xmm) emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, ent.slot, rx);
+                        else { emit(OP_XLOAD_MEM, 0, ent.slot); emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, 0, rx); emit(OP_XSTORE_MEM, ent.slot, 0); }
                         ent.type = TY_FLOAT;
                     } else {
                         uint8_t dh = as_hw(Val{ent.slot, false, 0}, 0);
@@ -769,15 +1076,49 @@ inline void Compiler::statement() {
 
         if (peek(1).type == Tok::Dot) {
             std::string obj_name = advance().text;
+
+            // Check module-qualified call or attribute: mod.fn(...) / mod.var = ...
+            if (module_aliases.count(obj_name)) {
+                expr();
+                return;
+            }
+
             if (!ctx().var_defined.count(obj_name)) warn_undefined_var(obj_name);
-            uint8_t obj_slot = get_var(obj_name);
-            int cls_idx = ctx().var_cls.count(obj_name) ? ctx().var_cls[obj_name] : -1;
-            advance();
+            Val cur_obj{ get_var(obj_name), false, 0,
+                         ctx().var_cls.count(obj_name) ? ctx().var_cls[obj_name] : -1,
+                         ctx().var_types.count(obj_name) ? ctx().var_types[obj_name] : TY_INT };
+
+            advance(); // '.'
             std::string member = advance().text;
 
+            // Walk chained attributes `a.b.c ...` while followed by `.`
+            while (peek().type == Tok::Dot) {
+                if (cur_obj.cls_idx >= 0) {
+                    int fi = classes[cur_obj.cls_idx].find_field(member);
+                    if (fi >= 0) {
+                        const auto& fld = classes[cur_obj.cls_idx].fields[fi];
+                        uint8_t tmp = alloc_temp();
+                        uint8_t ph = as_hw(cur_obj, 0);
+                        uint8_t dh = dst_hw(tmp, 0);
+                        emit(OP_LOAD_PTR_OFF, dh, ph, fld.slot_off);
+                        commit_dst(tmp, dh);
+                        cur_obj = Val{tmp, false, 0, -1, fld.val_type};
+                    }
+                } else {
+                    uint8_t tmp = alloc_temp();
+                    uint8_t dh = dst_hw(tmp, 0);
+                    uint8_t ph = as_hw(cur_obj, 1);
+                    uint8_t ah = as_hw(Val{0, true, get_attr_id(member)}, 2);
+                    emit(OP_CALL_I64_2, dh, ph, ah, reinterpret_cast<uint64_t>(&gsl_bridge_obj_get_dyn));
+                    commit_dst(tmp, dh);
+                    cur_obj = Val{tmp, false, 0, -1, TY_INT};
+                }
+                advance(); // '.'
+                member = advance().text;
+            }
+
             if (match(Tok::LParen)) {
-                emit_method_call(Val{obj_slot, false, 0, cls_idx,
-                    ctx().var_types.count(obj_name) ? ctx().var_types[obj_name] : TY_INT}, member, -1);
+                emit_method_call(cur_obj, obj_name, member, -1);
                 return;
             }
             if (match(Tok::LBracket)) {
@@ -785,11 +1126,11 @@ inline void Compiler::statement() {
                 match(Tok::RBracket);
                 match(Tok::Assign);
                 Val rhs = expr();
-                int fi = (cls_idx >= 0) ? classes[cls_idx].find_field(member) : -1;
+                int fi = (cur_obj.cls_idx >= 0) ? classes[cur_obj.cls_idx].find_field(member) : -1;
                 if (fi >= 0) {
-                    const auto& fld = classes[cls_idx].fields[fi];
+                    const auto& fld = classes[cur_obj.cls_idx].fields[fi];
                     Val bv = apply_bias_sub(rhs, fld.bias);
-                    uint8_t ph = as_hw(Val{obj_slot, false, 0}, 0);
+                    uint8_t ph = as_hw(cur_obj, 0);
                     if (fld.kind == FLD_PBIT_ARR) {
                         uint64_t mask = (fld.bit_cnt >= 64) ? ~0ULL : ((1ULL << fld.bit_cnt) - 1ULL);
                         if (idx.is_const) {
@@ -820,28 +1161,62 @@ inline void Compiler::statement() {
                 }
                 return;
             }
-            if (match(Tok::Assign) && cls_idx >= 0) {
-                auto& fld = get_or_add_field(cls_idx, member);
-                if (peek().type == Tok::LBracket && (fld.kind == FLD_PBIT_ARR || fld.kind == FLD_ARR)) {
-                    std::vector<int64_t> elems;
-                    parse_list_literal_consts(elems);
-                    uint8_t ph = as_hw(Val{obj_slot, false, 0}, 0);
-                    for (size_t i = 0; i < elems.size(); ++i) {
-                        Val ev{0, true, elems[i]};
-                        Val bv = apply_bias_sub(ev, fld.bias);
-                        uint8_t vh = as_hw(bv, 1);
-                        if (fld.kind == FLD_PBIT_ARR) {
-                            uint64_t mask = (fld.bit_cnt >= 64) ? ~0ULL : ((1ULL << fld.bit_cnt) - 1ULL);
-                            emit(OP_SET_BIT_CONST, ph, fld.slot_off, static_cast<uint8_t>(fld.bit_pos + i * fld.bit_cnt), mask, vh);
-                        } else {
-                            emit(OP_STORE_PTR_OFF, ph, fld.slot_off + i, vh);
+            if (match(Tok::Assign)) {
+                if (cur_obj.cls_idx >= 0) {
+                    auto& fld = get_or_add_field(cur_obj.cls_idx, member);
+                    if (peek().type == Tok::LBracket && (fld.kind == FLD_PBIT_ARR || fld.kind == FLD_ARR)) {
+                        std::vector<int64_t> elems;
+                        parse_list_literal_consts(elems);
+                        uint8_t ph = as_hw(cur_obj, 0);
+                        for (size_t i = 0; i < elems.size(); ++i) {
+                            Val ev{0, true, elems[i]};
+                            Val bv = apply_bias_sub(ev, fld.bias);
+                            uint8_t vh = as_hw(bv, 1);
+                            if (fld.kind == FLD_PBIT_ARR) {
+                                uint64_t mask = (fld.bit_cnt >= 64) ? ~0ULL : ((1ULL << fld.bit_cnt) - 1ULL);
+                                emit(OP_SET_BIT_CONST, ph, fld.slot_off, static_cast<uint8_t>(fld.bit_pos + i * fld.bit_cnt), mask, vh);
+                            } else {
+                                emit(OP_STORE_PTR_OFF, ph, fld.slot_off + i, vh);
+                            }
                         }
+                        return;
                     }
-                    return;
+                    Val rhs = expr();
+                    uint8_t ph = as_hw(cur_obj, 0);
+                    emit_field_set_const(ph, fld, rhs);
+                } else {
+                    Val rhs = expr();
+                    uint8_t tmp = alloc_temp();
+                    uint8_t dh = dst_hw(tmp, 0);
+                    uint8_t ph = as_hw(cur_obj, 1);
+                    uint8_t ah = as_hw(Val{0, true, get_attr_id(member)}, 2);
+                    uint8_t vh = as_hw(rhs, 3);
+                    emit(OP_CALL_I64_3, dh, ph, ah, vh, reinterpret_cast<uint64_t>(&gsl_bridge_obj_set_dyn));
                 }
+                return;
+            }
+            if (match(Tok::PlusAssign) || match(Tok::MinusAssign)) {
+                bool is_sub = (toks[cur - 1].type == Tok::MinusAssign);
                 Val rhs = expr();
-                uint8_t ph = as_hw(Val{obj_slot, false, 0}, 0);
-                emit_field_set_const(ph, fld, rhs);
+                if (cur_obj.cls_idx >= 0) {
+                    auto& fld = get_or_add_field(cur_obj.cls_idx, member);
+                    uint8_t ph = as_hw(cur_obj, 0);
+                    uint8_t cur_v = alloc_temp();
+                    uint8_t ch = dst_hw(cur_v, 1);
+                    emit(OP_LOAD_PTR_OFF, ch, ph, fld.slot_off);
+                    if (fld.val_type == TY_FLOAT || rhs.type == TY_FLOAT) {
+                        fld.val_type = TY_FLOAT;
+                        emit(OP_GP2X, 0, ch);
+                        uint8_t rx = as_xmm(rhs, 1);
+                        emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, 0, rx);
+                        emit(OP_X2GP, 1, 0);
+                        emit(OP_STORE_PTR_OFF, ph, fld.slot_off, 1);
+                    } else {
+                        uint8_t rh = as_hw(rhs, 2);
+                        emit(is_sub ? OP_SUB_RR : OP_ADD_RR, ch, rh);
+                        emit(OP_STORE_PTR_OFF, ph, fld.slot_off, ch);
+                    }
+                }
                 return;
             }
             return;
@@ -853,12 +1228,11 @@ inline void Compiler::statement() {
             ctx().var_defined.insert(name);
             const_list_lens.erase(name);
 
-            // Check if dict literal can be unrolled directly to registers/stack slots
             if (peek().type == Tok::LBrace) {
                 std::unordered_set<std::string> ukeys;
                 bool len_static = true;
                 if (can_unroll_dict(name, cur, ukeys, len_static)) {
-                    advance(); // '{'
+                    advance();
                     UnrolledDict ud;
                     ud.len_known = len_static;
                     for (const auto& k : ukeys) {
@@ -893,23 +1267,26 @@ inline void Compiler::statement() {
             }
             ctx().unrolled_dicts.erase(name);
 
-            // Track compile-time list length for bounds-check elimination on [a, b, ...] or [v] * const
             if (peek().type == Tok::LBracket) {
                 size_t scan = cur + 1;
                 int bd = 1;
                 int64_t commas = 0;
                 bool has_elem = false;
+                bool is_comp = false;
                 while (scan < toks.size() && bd > 0) {
                     if (toks[scan].type == Tok::LBracket) ++bd;
                     else if (toks[scan].type == Tok::RBracket) --bd;
+                    else if (bd == 1 && toks[scan].type == Tok::For) is_comp = true;
                     else if (bd == 1 && toks[scan].type == Tok::Comma) ++commas;
                     else if (bd == 1) has_elem = true;
                     ++scan;
                 }
-                if (scan < toks.size() && toks[scan].type == Tok::Star && scan + 1 < toks.size() && toks[scan + 1].type == Tok::IntLit && commas == 0 && has_elem) {
-                    const_list_lens[name] = toks[scan + 1].val;
-                } else if (scan >= cur + 1 && (scan >= toks.size() || toks[scan].type != Tok::Star)) {
-                    const_list_lens[name] = has_elem ? (commas + 1) : 0;
+                if (!is_comp) {
+                    if (scan < toks.size() && toks[scan].type == Tok::Star && scan + 1 < toks.size() && toks[scan + 1].type == Tok::IntLit && commas == 0 && has_elem) {
+                        const_list_lens[name] = toks[scan + 1].val;
+                    } else if (scan >= cur + 1 && (scan >= toks.size() || toks[scan].type != Tok::Star)) {
+                        const_list_lens[name] = has_elem ? (commas + 1) : 0;
+                    }
                 }
             }
 
@@ -947,9 +1324,6 @@ inline void Compiler::statement() {
             Val rhs = expr();
 
             if ((dty == TY_STR || dty == TY_STR8 || rhs.type == TY_STR || rhs.type == TY_STR8) && !is_sub) {
-                if (dty == TY_STR8 && rhs.type == TY_STR8 && rhs.is_const) {
-                    // Runtime LHS str8 + const str8: check if could exceed 8; promote to TY_STR safely
-                }
                 Val ls = promote_to_str(Val{dst, false, 0, -1, dty});
                 Val rs = promote_to_str(rhs);
                 ctx().var_types[name] = TY_STR;
@@ -969,13 +1343,8 @@ inline void Compiler::statement() {
                 }
                 ctx().var_types[name] = TY_FLOAT;
                 uint8_t rx = as_xmm(rhs, 1);
-                if (is_xr) {
-                    emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, xs, rx);
-                } else {
-                    emit(OP_XLOAD_MEM, 0, xs);
-                    emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, 0, rx);
-                    emit(OP_XSTORE_MEM, xs, 0);
-                }
+                if (is_xr) emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, xs, rx);
+                else { emit(OP_XLOAD_MEM, 0, xs); emit(is_sub ? OP_XSUB_RR : OP_XADD_RR, 0, rx); emit(OP_XSTORE_MEM, xs, 0); }
                 return;
             }
 
@@ -1076,6 +1445,16 @@ inline uint32_t Compiler::compile_cond_jump(bool jump_if_true, uint32_t target_l
         commit_dst(tmp, dh);
         uint8_t ch = as_hw(Val{tmp, false, 0}, 0);
         return emit(want_true ? OP_TEST_JNZ : OP_TEST_JZ, ch, target_line);
+    }
+
+    if (op == Tok::Is) {
+        advance();
+        bool is_not = match(Tok::Not);
+        Val rhs = additive();
+        uint8_t lh = as_hw(lhs, 0);
+        uint8_t rh = as_hw(rhs, 1);
+        bool want_eq = is_not ? !jump_if_true : jump_if_true;
+        return emit(want_eq ? OP_CMP_JE : OP_CMP_JNE, lh, rh, target_line);
     }
 
     if ((op == Tok::Eq || op == Tok::Ne || op == Tok::Lt ||

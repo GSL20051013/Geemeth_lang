@@ -7,27 +7,52 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string_view>
 
 namespace Geemeth {
 
+extern "C" inline int64_t gsl_bridge_call_fn_ctx(int64_t fn_slot_addr, int64_t ctx_ptr) noexcept {
+    auto* slot = reinterpret_cast<std::atomic<JITFunc>*>(fn_slot_addr);
+    JITFunc fn = slot->load(std::memory_order_acquire);
+    while (!fn) {
+        cpu_pause();
+        fn = slot->load(std::memory_order_acquire);
+    }
+    return fn(reinterpret_cast<int64_t*>(ctx_ptr));
+}
+
 class Compiler {
-    static constexpr uint8_t HW_VAR_REGS[7]  = { 12, 13, 14, 15, 5, 6, 7 }; // R12..R15, RBP, RSI, RDI
-    static constexpr uint8_t HW_TEMP_REGS[4] = { 8, 9, 10, 11 };           // R8..R11
+    static constexpr uint8_t HW_VAR_REGS[7]  = { 12, 13, 14, 15, 5, 6, 7 };
+    static constexpr uint8_t HW_TEMP_REGS[4] = { 8, 9, 10, 11 };
 
     std::vector<Token> toks;
     size_t cur{0};
+    std::string script_dir{"."};
+
     std::vector<ClassInfo> classes;
-    std::unordered_map<std::string, size_t>  func_ids;
-    std::unordered_map<std::string, int>     func_ret_cls;
-    std::unordered_map<std::string, ValType> func_ret_type;
-    std::unordered_map<std::string, int64_t> const_list_lens;
-    std::unordered_map<std::string, const char*> str_pool;
+    std::unordered_map<std::string, int>                    class_aliases;
+    std::unordered_map<std::string, size_t>                 func_ids;
+    std::unordered_map<std::string, int>                    func_ret_cls;
+    std::unordered_map<std::string, ValType>                func_ret_type;
+    std::unordered_map<size_t, std::vector<ParamInfo>>      func_params;
+    std::unordered_map<std::string, int64_t>                const_list_lens;
+    std::unordered_map<std::string, const char*>            str_pool;
+    std::unordered_map<std::string, int64_t>                attr_ids;
+    int64_t                                                 next_attr_id{1};
+
+    std::vector<ModuleInfo>                                 modules;
+    std::unordered_map<std::string, size_t>                 loaded_modules;   // mod_name -> modules idx
+    std::unordered_map<std::string, size_t>                 module_aliases;   // alias -> modules idx
+    std::unordered_map<std::string, std::pair<size_t, std::string>> imported_symbols; // local_name -> (mod_idx, orig_name)
+    std::vector<int64_t*>                                   module_frames;
+
     std::vector<FuncContext> ctx_stack;
-    std::vector<char*> string_arena;
-    ExecutionEngine* engine_ptr{nullptr};
-    std::string last_len_ident;
-    std::string last_expr_ident;
+    std::vector<char*>       string_arena;
+    ExecutionEngine*         engine_ptr{nullptr};
+    std::string              last_len_ident;
+    std::string              last_expr_ident;
 
     const Token& peek(size_t off = 0) const noexcept {
         return (cur + off < toks.size()) ? toks[cur + off] : toks.back();
@@ -57,8 +82,16 @@ class Compiler {
 
     static uint64_t canonical_dict_key_bits(Val k) noexcept {
         uint64_t raw = static_cast<uint64_t>(k.imm);
-        if (k.type == TY_FLOAT && ((raw << 1) == 0)) return 0; // canonicalize -0.0 -> +0.0
+        if (k.type == TY_FLOAT && ((raw << 1) == 0)) return 0;
         return raw;
+    }
+
+    int64_t get_attr_id(const std::string& name) {
+        auto it = attr_ids.find(name);
+        if (it != attr_ids.end()) return it->second;
+        int64_t id = next_attr_id++;
+        attr_ids[name] = id;
+        return id;
     }
 
     static uint8_t alloc_slot_from(FuncContext& fctx) {
@@ -80,6 +113,8 @@ class Compiler {
     }
 
     int find_class(const std::string& n) const noexcept {
+        auto it = class_aliases.find(n);
+        if (it != class_aliases.end()) return it->second;
         for (int i = 0; i < static_cast<int>(classes.size()); ++i) if (classes[i].name == n) return i;
         return -1;
     }
@@ -291,6 +326,17 @@ class Compiler {
             commit_dst(dst, dh);
             return Val{dst, false, 0, -1, TY_STR, false, false};
         }
+        if (v.type == TY_BOOL) {
+            const char* t = intern_str("True");
+            const char* f = intern_str("False");
+            uint8_t dst = alloc_temp();
+            uint8_t dh = dst_hw(dst, 0);
+            if (v.is_const) {
+                std::string s = v.imm ? "True" : "False";
+                return Val{0, true, pack_str8(s), -1, TY_STR8, false};
+            }
+            (void)t; (void)f;
+        }
         uint8_t dst = alloc_temp();
         uint8_t ih = as_hw(v, 1);
         uint8_t dh = dst_hw(dst, 0);
@@ -310,7 +356,7 @@ class Compiler {
         }
         if (tk.type == Tok::True || tk.type == Tok::False) {
             key_id = "i:" + std::to_string(tk.val);
-            out_val = Val{0, true, tk.val, -1, TY_INT, true};
+            out_val = Val{0, true, tk.val, -1, TY_BOOL, true};
             ++idx;
             return true;
         }
@@ -354,7 +400,6 @@ class Compiler {
         return false;
     }
 
-    // Check if `dict_name` initialized at `brace_pos` only ever uses <=8 constant keys and never escapes
     bool can_unroll_dict(const std::string& dict_name, size_t brace_pos,
                          std::unordered_set<std::string>& out_keys, bool& len_static) const {
         out_keys.clear();
@@ -411,19 +456,15 @@ class Compiler {
                 if (i > 0 && toks[i - 1].type == Tok::Dot) continue;
                 Tok prev_t = (i > 0) ? toks[i - 1].type : Tok::Eof;
                 Tok next_t = (i + 1 < toks.size()) ? toks[i + 1].type : Tok::Eof;
-                // len(d)
                 if (i >= 2 && toks[i - 2].type == Tok::Len && prev_t == Tok::LParen && next_t == Tok::RParen) continue;
-                // <const> in d  or  <const> not in d
                 if (prev_t == Tok::In && next_t != Tok::LBracket) {
                     size_t kb = (i >= 3 && toks[i - 2].type == Tok::Not) ? (i - 3) : (i - 2);
-                    // Verify simple 1-token const key before `in`
                     if (toks[kb].type == Tok::IntLit || toks[kb].type == Tok::StrLit ||
                         toks[kb].type == Tok::FloatLit || toks[kb].type == Tok::True || toks[kb].type == Tok::False) {
                         continue;
                     }
                     return false;
                 }
-                // d[const_key]
                 if (next_t == Tok::LBracket) {
                     size_t ki = i + 2;
                     std::string kid; Val kv;
@@ -437,7 +478,6 @@ class Compiler {
                     i = ki;
                     continue;
                 }
-                // Any other use (return d, foo(d), d = ..., for k in d, d.get, etc.) => fall back to flatmap
                 return false;
             }
         }
@@ -622,6 +662,8 @@ class Compiler {
         if (!match(Tok::Indent)) return;
 
         ClassInfo& ci = classes[cls_idx];
+        ci.is_struct = true;
+        ci.total_slots = 0; // __struct__ packs from slot 0 with no __dict__ overhead
         while (peek().type != Tok::Dedent && peek().type != Tok::Eof) {
             if (peek().type == Tok::Newline) { advance(); continue; }
             if (match(Tok::Pass)) { skip_newlines(); continue; }
@@ -679,15 +721,51 @@ class Compiler {
         return ci.fields.back();
     }
 
+    void prescan_class_fields(int cls_idx, size_t body_start) {
+        size_t i = body_start;
+        int d = 1;
+        while (i < toks.size() && d > 0) {
+            if (toks[i].type == Tok::Indent) ++d;
+            else if (toks[i].type == Tok::Dedent) --d;
+            else if (toks[i].type == Tok::Ident && toks[i].text == "self" &&
+                     i + 3 < toks.size() && toks[i + 1].type == Tok::Dot &&
+                     toks[i + 2].type == Tok::Ident &&
+                     (toks[i + 3].type == Tok::Assign || toks[i + 3].type == Tok::PlusAssign || toks[i + 3].type == Tok::MinusAssign)) {
+                get_or_add_field(cls_idx, toks[i + 2].text);
+            }
+            ++i;
+        }
+    }
+
     void compile_class() {
         advance();
         std::string cname = advance().text;
-        if (match(Tok::LParen)) match(Tok::RParen);
+        int parent_idx = -1;
+        if (match(Tok::LParen)) {
+            if (peek().type == Tok::Ident) {
+                parent_idx = find_class(advance().text);
+            }
+            while (peek().type != Tok::RParen && peek().type != Tok::Eof) advance();
+            match(Tok::RParen);
+        }
         match(Tok::Colon);
         int cls_idx = static_cast<int>(classes.size());
-        classes.push_back(ClassInfo{cname});
+        ClassInfo ci;
+        ci.name = cname;
+        ci.parent_cls = parent_idx;
+        if (parent_idx >= 0) {
+            ci.total_slots = classes[parent_idx].total_slots;
+            ci.fields      = classes[parent_idx].fields;
+            ci.methods     = classes[parent_idx].methods;
+        }
+        classes.push_back(std::move(ci));
+        class_aliases[cname] = cls_idx;
+
         skip_newlines();
         if (match(Tok::Indent)) {
+            if (peek().type != Tok::Def || peek(1).text != "__struct__") {
+                prescan_class_fields(cls_idx, cur);
+            }
             while (peek().type != Tok::Dedent && peek().type != Tok::Eof) {
                 if (peek().type == Tok::Newline) { advance(); continue; }
                 if (peek().type == Tok::Def) {
@@ -713,7 +791,7 @@ class Compiler {
         fctx.self_cls = owner_cls;
 
         match(Tok::LParen);
-        std::vector<std::pair<std::string, ValType>> params;
+        std::vector<ParamInfo> params;
         uint8_t pcount = 0;
         while (peek().type != Tok::RParen && peek().type != Tok::Eof) {
             std::string pname = advance().text;
@@ -725,6 +803,7 @@ class Compiler {
                 else if (ty_tok.type == Tok::StrCast) pty = TY_STR;
                 else if (ty_tok.text == "dict") pty = TY_DICT;
                 else if (ty_tok.text == "list") pty = TY_LIST;
+                else if (ty_tok.text == "bool") pty = TY_BOOL;
                 else {
                     int ci = find_class(ty_tok.text);
                     if (ci >= 0) pcls = ci;
@@ -738,12 +817,45 @@ class Compiler {
                     }
                 }
             }
+
+            bool has_def = false;
+            Val def_v{};
+            if (match(Tok::Assign)) {
+                has_def = true;
+                bool neg = match(Tok::Minus);
+                Token dt = advance();
+                if (dt.type == Tok::IntLit) {
+                    int64_t v = neg ? -dt.val : dt.val;
+                    def_v = Val{0, true, v, -1, TY_INT, (v >= 0 && v <= 0x7FFFFFFFLL)};
+                    if (pty == TY_INT) pty = TY_INT;
+                } else if (dt.type == Tok::FloatLit) {
+                    double d = std::bit_cast<double>(dt.val);
+                    if (neg) d = -d;
+                    def_v = Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT};
+                    pty = TY_FLOAT;
+                } else if (dt.type == Tok::True || dt.type == Tok::False) {
+                    def_v = Val{0, true, dt.val, -1, TY_BOOL, true};
+                    pty = TY_BOOL;
+                } else if (dt.type == Tok::None) {
+                    def_v = Val{0, true, 0, -1, TY_NONE, true};
+                    pty = TY_NONE;
+                } else if (dt.type == Tok::StrLit) {
+                    const char* sp = intern_str(dt.text);
+                    def_v = Val{0, true, reinterpret_cast<int64_t>(sp), -1, TY_STR};
+                    // Store string defaults as TY_STR so any string length (<=8 or >8) works seamlessly
+                    def_v.imm = static_cast<int64_t>(dt.text.size());
+                    def_v.slot = 1; // flag in default_val: slot=1 means StrLit interned at imm_str below
+                    def_v.cls_idx = static_cast<int>(string_arena.size() - 1);
+                    pty = TY_STR;
+                }
+            }
+
             uint8_t s = alloc_slot_from(fctx);
             fctx.var_slots[pname] = s;
             fctx.var_defined.insert(pname);
             fctx.var_types[pname] = pty;
             if (pcls >= 0) fctx.var_cls[pname] = pcls;
-            params.push_back({pname, pty});
+            params.push_back(ParamInfo{pname, pty, pcls, has_def, def_v});
             ++pcount;
             match(Tok::Comma);
         }
@@ -757,19 +869,31 @@ class Compiler {
             else if (rt.type == Tok::StrCast) ret_ty = TY_STR;
             else if (rt.text == "dict") ret_ty = TY_DICT;
             else if (rt.text == "list") ret_ty = TY_LIST;
+            else if (rt.text == "bool") ret_ty = TY_BOOL;
             else ret_cls = find_class(rt.text);
         }
         match(Tok::Colon);
         skip_newlines();
 
-        if (owner_cls >= 0) classes[owner_cls].methods.push_back({fname, fid, ret_cls, ret_ty});
-        else { func_ids[fname] = fid; func_ret_cls[fname] = ret_cls; func_ret_type[fname] = ret_ty; }
+        func_params[fid] = params;
+        if (owner_cls >= 0) {
+            int existing = classes[owner_cls].find_method(fname);
+            if (existing >= 0) {
+                classes[owner_cls].methods[existing] = {fname, fid, ret_cls, ret_ty};
+            } else {
+                classes[owner_cls].methods.push_back({fname, fid, ret_cls, ret_ty});
+            }
+        } else {
+            func_ids[fname] = fid;
+            func_ret_cls[fname] = ret_cls;
+            func_ret_type[fname] = ret_ty;
+        }
 
         pre_allocate_hot_vars(fctx, cur, false);
         ctx_stack.push_back(std::move(fctx));
         for (uint8_t p = 0; p < pcount && p < 7; ++p) {
-            if (params[p].second == TY_FLOAT) {
-                auto [xs, is_xr] = get_xmm_var(params[p].first);
+            if (params[p].type == TY_FLOAT) {
+                auto [xs, is_xr] = get_xmm_var(params[p].name);
                 if (is_xr) emit(OP_XLOAD_MEM, xs, p);
                 else { emit(OP_XLOAD_MEM, 0, p); emit(OP_XSTORE_MEM, xs, 0); }
             } else {
@@ -807,6 +931,122 @@ class Compiler {
         match(Tok::Dedent);
     }
 
+    size_t ensure_native_module(const std::string& mname) {
+        auto it = loaded_modules.find(mname);
+        if (it != loaded_modules.end()) return it->second;
+        ModuleInfo mi;
+        mi.name = mname;
+        mi.is_native = true;
+        size_t idx = modules.size();
+        modules.push_back(std::move(mi));
+        loaded_modules[mname] = idx;
+        return idx;
+    }
+
+    int load_user_module(const std::string& mname) {
+        auto it = loaded_modules.find(mname);
+        if (it != loaded_modules.end()) return static_cast<int>(it->second);
+
+        std::string path = script_dir + "/" + mname + ".gsl";
+        std::ifstream file(path);
+        if (!file.is_open()) {
+            file.open(mname + ".gsl");
+            if (!file.is_open()) {
+                funcs[ctx().fn_id].warnings.push_back(
+                    "[Geemeth Warning] ModuleNotFoundError: No module named '" + mname + "'");
+                return -1;
+            }
+        }
+        std::stringstream ss;
+        ss << file.rdbuf();
+        Lexer lex(ss.str());
+        std::vector<Token> mod_toks = lex.tokenize();
+
+        size_t init_fid = funcs.size();
+        funcs.emplace_back();
+        if (engine_ptr) engine_ptr->ensure_fn_slot(init_fid);
+
+        int64_t* mod_ctx = new int64_t[256]();
+        module_frames.push_back(mod_ctx);
+
+        size_t mod_idx = modules.size();
+        modules.emplace_back();
+        loaded_modules[mname] = mod_idx;
+
+        auto saved_toks = std::move(toks);
+        size_t saved_cur = cur;
+        auto saved_func_ids = func_ids;
+        auto saved_ret_cls  = func_ret_cls;
+        auto saved_ret_type = func_ret_type;
+
+        toks = std::move(mod_toks);
+        cur  = 0;
+
+        FuncContext mctx;
+        mctx.fn_id = init_fid;
+        mctx.var_slots["__name__"] = alloc_slot_from(mctx);
+        mctx.var_defined.insert("__name__");
+        mctx.var_types["__name__"] = TY_STR8;
+        pre_allocate_hot_vars(mctx, 0, true);
+        ctx_stack.push_back(std::move(mctx));
+        store_val_to_slot(ctx().var_slots["__name__"], Val{0, true, pack_str8(mname), -1, TY_STR8});
+
+        skip_newlines();
+        while (peek().type != Tok::Eof) {
+            statement();
+            skip_newlines();
+        }
+        // Flush top-level module var registers (R12..RDI) into mod_ctx[0..6]
+        for (const auto& [vname, vslot] : ctx().var_slots) {
+            if (is_hw_slot(vslot)) {
+                ValType vt = ctx().var_types.count(vname) ? ctx().var_types[vname] : TY_INT;
+                if (vt == TY_FLOAT && ctx().xmm_var_slots.count(vname)) {
+                    uint8_t xs = ctx().xmm_var_slots[vname];
+                    if (xs >= 6 && xs <= 15) emit(OP_XSTORE_MEM, vslot, xs);
+                } else {
+                    emit(OP_STORE_MEM, vslot, slot_to_hw(vslot));
+                }
+            } else if (ctx().var_types.count(vname) && ctx().var_types[vname] == TY_FLOAT && ctx().xmm_var_slots.count(vname)) {
+                uint8_t xs = ctx().xmm_var_slots[vname];
+                if (xs >= 6 && xs <= 15) emit(OP_XSTORE_MEM, vslot, xs);
+            }
+        }
+        emit(OP_RET_VOID);
+
+        ModuleInfo& mi = modules[mod_idx];
+        mi.name      = mname;
+        mi.is_native = false;
+        mi.mod_ctx   = mod_ctx;
+        mi.var_slots = ctx().var_slots;
+        mi.var_types = ctx().var_types;
+        mi.var_cls   = ctx().var_cls;
+        for (const auto& [fn_n, fid] : func_ids) {
+            if (!saved_func_ids.count(fn_n)) mi.funcs[fn_n] = fid;
+        }
+        for (int ci = 0; ci < static_cast<int>(classes.size()); ++ci) {
+            mi.classes[classes[ci].name] = ci;
+        }
+
+        ctx_stack.pop_back();
+        func_ids      = std::move(saved_func_ids);
+        func_ret_cls  = std::move(saved_ret_cls);
+        func_ret_type = std::move(saved_ret_type);
+        toks = std::move(saved_toks);
+        cur  = saved_cur;
+
+        // Emit one-time module init call in the importer
+        if (engine_ptr) {
+            uint64_t fn_slot_addr = engine_ptr->ensure_fn_slot(init_fid);
+            uint8_t tmp = alloc_temp();
+            uint8_t dh = dst_hw(tmp, 0);
+            uint8_t ah = as_hw(Val{0, true, static_cast<int64_t>(fn_slot_addr)}, 1);
+            uint8_t bh = as_hw(Val{0, true, reinterpret_cast<int64_t>(mod_ctx)}, 2);
+            emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_call_fn_ctx));
+        }
+        return static_cast<int>(mod_idx);
+    }
+
+    // Implemented in frontend_stmt.hpp
     bool analyze_for_parallel(size_t body_pos, const std::string& loop_var, bool explicit_pfor,
                               std::vector<std::string>& captures, std::vector<std::string>& reductions,
                               size_t& body_end_out) const;
@@ -819,7 +1059,14 @@ class Compiler {
     void patch_jump_target(uint32_t line_idx, uint32_t target_line);
     uint32_t compile_cond_jump(bool jump_if_true, uint32_t target_line);
 
+    // Implemented in frontend_expr.hpp
+    Val emit_native_module_call(const std::string& mod_name, const std::string& mname,
+                                const std::vector<Val>& args, int target_slot, bool target_is_xmm);
+    Val emit_call_to_fid(size_t fid, const std::vector<Val>& pos_args,
+                         const std::vector<std::pair<std::string, Val>>& kw_args,
+                         int target_slot, bool target_is_xmm, int rcls, ValType rty);
     Val expr(int target_slot = -1, bool target_is_xmm = false);
+    Val ternary(int target_slot = -1, bool target_is_xmm = false);
     Val logic_or(int target_slot = -1, bool target_is_xmm = false);
     Val logic_and(int target_slot = -1, bool target_is_xmm = false);
     Val logic_not(int target_slot = -1);
@@ -828,23 +1075,32 @@ class Compiler {
     Val multiplicative(int target_slot = -1, bool target_is_xmm = false);
     Val unary(int target_slot = -1, bool target_is_xmm = false);
     Val power(int target_slot = -1, bool target_is_xmm = false);
-    Val emit_method_call(Val obj, const std::string& mname, int target_slot);
+    Val emit_method_call(Val obj, const std::string& obj_name, const std::string& mname, int target_slot);
     Val postfix(int target_slot = -1);
     Val primary(int target_slot = -1, bool target_is_xmm = false);
 
 public:
     std::vector<FunctionUnit> funcs;
 
-    explicit Compiler(std::vector<Token> tokens) : toks(std::move(tokens)) {
+    explicit Compiler(std::vector<Token> tokens, std::string base_dir = ".")
+        : toks(std::move(tokens)), script_dir(std::move(base_dir)) {
         funcs.emplace_back();
         ctx_stack.push_back(FuncContext{0});
     }
-    ~Compiler() { for (char* p : string_arena) delete[] p; }
+    ~Compiler() {
+        for (char* p : string_arena) delete[] p;
+        for (int64_t* mf : module_frames) delete[] mf;
+    }
 
     void compile(ExecutionEngine& engine) {
         engine_ptr = &engine;
         engine_ptr->ensure_fn_slot(0);
-        pre_allocate_hot_vars(ctx_stack[0], 0, true);
+        auto& c0 = ctx_stack[0];
+        c0.var_slots["__name__"] = alloc_slot_from(c0);
+        c0.var_defined.insert("__name__");
+        c0.var_types["__name__"] = TY_STR8;
+        pre_allocate_hot_vars(c0, 0, true);
+        store_val_to_slot(c0.var_slots["__name__"], Val{0, true, pack_str8("__main__"), -1, TY_STR8});
         skip_newlines();
         while (peek().type != Tok::Eof) {
             statement();
