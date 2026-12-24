@@ -7,6 +7,7 @@
 namespace Geemeth {
 
 enum FieldKind : uint8_t { FLD_WORD = 0, FLD_BIT = 1, FLD_PBIT_ARR = 2, FLD_ARR = 3 };
+enum ValType   : uint8_t { TY_INT = 0, TY_FLOAT = 1, TY_STR8 = 2, TY_STR_PTR = 3 };
 
 struct ClassField {
     std::string name;
@@ -16,12 +17,14 @@ struct ClassField {
     uint8_t     bit_cnt{64};
     uint8_t     arr_len{0};
     int64_t     bias{0};
+    ValType     val_type{TY_INT};
 };
 
 struct ClassMethod {
     std::string name;
     size_t      func_id{0};
     int         ret_cls{-1};
+    ValType     ret_type{TY_INT};
 };
 
 struct ClassInfo {
@@ -48,6 +51,7 @@ struct Val {
     bool    is_const{false};
     int64_t imm{0};
     int     cls_idx{-1};
+    ValType type{TY_INT};
 };
 
 struct FuncContext {
@@ -55,10 +59,12 @@ struct FuncContext {
     int    self_cls{-1};
     std::unordered_map<std::string, uint8_t> var_slots;
     std::unordered_map<std::string, int>     var_cls;
+    std::unordered_map<std::string, ValType> var_types;
     uint8_t next_var_slot{0};
-    uint8_t next_obj_slot{64};   // Frame slots 64..127 hold stack-allocated __struct__ objects
-    uint8_t next_temp_slot{128}; // 128..131 = R8..R11, 132..190 = memory temps
+    uint8_t next_obj_slot{64};
+    uint8_t next_temp_slot{128};
     std::vector<uint32_t> break_stack;
+    std::vector<uint32_t> continue_stack;
 };
 
 } // namespace Geemeth

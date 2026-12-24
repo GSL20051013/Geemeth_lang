@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <bit>
 #include <climits>
+#include <cmath>
 #include <cstring>
+#include <string_view>
 
 namespace Geemeth {
 
@@ -16,8 +18,9 @@ class Compiler {
     std::vector<Token> toks;
     size_t cur{0};
     std::vector<ClassInfo> classes;
-    std::unordered_map<std::string, size_t> func_ids;
-    std::unordered_map<std::string, int>    func_ret_cls;
+    std::unordered_map<std::string, size_t>  func_ids;
+    std::unordered_map<std::string, int>     func_ret_cls;
+    std::unordered_map<std::string, ValType> func_ret_type;
     std::vector<FuncContext> ctx_stack;
     std::vector<char*> string_arena;
     ExecutionEngine* engine_ptr{nullptr};
@@ -38,6 +41,14 @@ class Compiler {
     static constexpr uint8_t slot_to_hw(uint8_t s) noexcept {
         if (s < 7) return HW_VAR_REGS[s];
         return HW_TEMP_REGS[s - 128];
+    }
+
+    static constexpr int64_t pack_str8(std::string_view sv) noexcept {
+        uint64_t d = 0;
+        for (size_t i = 0; i < sv.size() && i < 8; ++i) {
+            d |= static_cast<uint64_t>(static_cast<uint8_t>(sv[i])) << (i * 8);
+        }
+        return static_cast<int64_t>(d);
     }
 
     int find_class(const std::string& n) const noexcept {
@@ -128,6 +139,20 @@ class Compiler {
         }
     }
 
+    Val promote_to_float(Val v) {
+        if (v.type == TY_FLOAT) return v;
+        if (v.is_const) {
+            double d = static_cast<double>(v.imm);
+            return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT};
+        }
+        uint8_t dst = alloc_temp();
+        uint8_t vh = as_hw(v, 1);
+        uint8_t dh = dst_hw(dst, 0);
+        emit(OP_I2F_R, dh, vh);
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1, TY_FLOAT};
+    }
+
     Val apply_bias_sub(Val v, int64_t bias) {
         if (bias == 0) return v;
         if (v.is_const) return Val{0, true, v.imm - bias, -1};
@@ -141,9 +166,9 @@ class Compiler {
         return Val{dst, false, 0, -1};
     }
 
-    Val apply_bias_add(Val v, int64_t bias) {
-        if (bias == 0) return v;
-        if (v.is_const) return Val{0, true, v.imm + bias, -1};
+    Val apply_bias_add(Val v, int64_t bias, ValType ty = TY_INT) {
+        if (bias == 0) { v.type = ty; return v; }
+        if (v.is_const) return Val{0, true, v.imm + bias, -1, ty};
         uint8_t dst = alloc_temp();
         uint8_t vh = as_hw(v, 0);
         uint8_t dh = dst_hw(dst, 0);
@@ -151,7 +176,7 @@ class Compiler {
         if (bias >= -128 && bias <= 127) emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(bias)));
         else emit(OP_ADD_RI32, dh, static_cast<uint32_t>(static_cast<int32_t>(bias)));
         commit_dst(dst, dh);
-        return Val{dst, false, 0, -1};
+        return Val{dst, false, 0, -1, ty};
     }
 
     void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope) {
@@ -308,7 +333,7 @@ class Compiler {
         match(Tok::Dedent);
     }
 
-    const ClassField& get_or_add_field(int cls_idx, const std::string& fname) {
+    ClassField& get_or_add_field(int cls_idx, const std::string& fname) {
         ClassInfo& ci = classes[cls_idx];
         int fi = ci.find_field(fname);
         if (fi >= 0) return ci.fields[fi];
@@ -357,10 +382,15 @@ class Compiler {
         while (peek().type != Tok::RParen && peek().type != Tok::Eof) {
             std::string pname = advance().text;
             int pcls = (pcount == 0 && owner_cls >= 0) ? owner_cls : -1;
+            ValType pty = TY_INT;
             if (match(Tok::Colon)) {
                 Token ty_tok = advance();
-                int ci = find_class(ty_tok.text);
-                if (ci >= 0) pcls = ci;
+                if (ty_tok.type == Tok::FloatCast || ty_tok.text == "float") pty = TY_FLOAT;
+                else if (ty_tok.text == "str") pty = TY_STR8;
+                else {
+                    int ci = find_class(ty_tok.text);
+                    if (ci >= 0) pcls = ci;
+                }
                 if (match(Tok::LBracket)) {
                     int d = 1;
                     while (d > 0 && peek().type != Tok::Eof) {
@@ -372,6 +402,7 @@ class Compiler {
             }
             uint8_t s = fctx.next_var_slot++;
             fctx.var_slots[pname] = s;
+            fctx.var_types[pname] = pty;
             if (pcls >= 0) fctx.var_cls[pname] = pcls;
             ++pcount;
             match(Tok::Comma);
@@ -379,15 +410,18 @@ class Compiler {
         match(Tok::RParen);
 
         int ret_cls = -1;
+        ValType ret_ty = TY_INT;
         if (match(Tok::Arrow)) {
             Token rt = advance();
-            ret_cls = find_class(rt.text);
+            if (rt.type == Tok::FloatCast || rt.text == "float") ret_ty = TY_FLOAT;
+            else if (rt.text == "str") ret_ty = TY_STR8;
+            else ret_cls = find_class(rt.text);
         }
         match(Tok::Colon);
         skip_newlines();
 
-        if (owner_cls >= 0) classes[owner_cls].methods.push_back({fname, fid, ret_cls});
-        else { func_ids[fname] = fid; func_ret_cls[fname] = ret_cls; }
+        if (owner_cls >= 0) classes[owner_cls].methods.push_back({fname, fid, ret_cls, ret_ty});
+        else { func_ids[fname] = fid; func_ret_cls[fname] = ret_cls; func_ret_type[fname] = ret_ty; }
 
         pre_allocate_hot_vars(fctx, cur, false);
         ctx_stack.push_back(std::move(fctx));
@@ -399,7 +433,8 @@ class Compiler {
         ctx_stack.pop_back();
     }
 
-    void emit_field_set_const(uint8_t ptr_hw, const ClassField& fld, Val val) {
+    void emit_field_set_const(uint8_t ptr_hw, ClassField& fld, Val val) {
+        fld.val_type = val.type;
         Val bv = apply_bias_sub(val, fld.bias);
         uint8_t vh = as_hw(bv, 1);
         if (fld.kind == FLD_BIT) {

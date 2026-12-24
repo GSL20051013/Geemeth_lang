@@ -97,7 +97,32 @@ enum Opcode : uint8_t {
     OP_CALL,
     OP_CALL_I64_2,
     OP_RET_VAL,
-    OP_RET_VOID
+    OP_RET_VOID,
+    // Float (f64) & ShortString (<=8 bytes)
+    OP_FADD_RR,
+    OP_FSUB_RR,
+    OP_FMUL_RR,
+    OP_FDIV_RR,
+    OP_FNEG_R,
+    OP_FSQRT_R,
+    OP_I2F_R,
+    OP_F2I_R,
+    OP_FCMP_JE,
+    OP_FCMP_JNE,
+    OP_FCMP_JB,
+    OP_FCMP_JBE,
+    OP_FCMP_JA,
+    OP_FCMP_JAE,
+    OP_FTEST_JZ,
+    OP_FTEST_JNZ,
+    OP_FSET_EQ,
+    OP_FSET_NE,
+    OP_FSET_LT,
+    OP_FSET_LE,
+    OP_FSET_GT,
+    OP_FSET_GE,
+    OP_STR8_GET,
+    OP_CALL_I64_1
 };
 
 } // namespace Geemeth

@@ -79,7 +79,36 @@ inline const StencilEntry STENCIL_TABLE[256] = {
     { S_CALL_I64_2,        sizeof(S_CALL_I64_2),       7, { {10, PATCH_REX_R, 1}, {12, PATCH_MODRM_REG, 1}, {14, PATCH_REX_R, 2}, {16, PATCH_MODRM_REG, 2}, {20, PATCH_IMM64, 3}, {40, PATCH_REX_B, 0}, {42, PATCH_MODRM_RM, 0} } },
 #endif
     { S_RET_VAL,           sizeof(S_RET_VAL),          2, { {0, PATCH_REX_R, 0}, {2, PATCH_MODRM_REG, 0} } },
-    { S_RET_VOID,          sizeof(S_RET_VOID),         0, {} }
+    { S_RET_VOID,          sizeof(S_RET_VOID),         0, {} },
+    // 65..88: Float (f64) & ShortString (str8)
+    { S_FADD_RR,           sizeof(S_FADD_RR),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {15, PATCH_REX_B, 0}, {18, PATCH_MODRM_RM, 0} } },
+    { S_FSUB_RR,           sizeof(S_FSUB_RR),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {15, PATCH_REX_B, 0}, {18, PATCH_MODRM_RM, 0} } },
+    { S_FMUL_RR,           sizeof(S_FMUL_RR),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {15, PATCH_REX_B, 0}, {18, PATCH_MODRM_RM, 0} } },
+    { S_FDIV_RR,           sizeof(S_FDIV_RR),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {15, PATCH_REX_B, 0}, {18, PATCH_MODRM_RM, 0} } },
+    { S_FNEG_R,            sizeof(S_FNEG_R),           6, { {0, PATCH_REX_B, 0}, {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_RM, 0}, {2, PATCH_MODRM_REG, 1}, {13, PATCH_REX_B, 0}, {15, PATCH_MODRM_RM, 0} } },
+    { S_FSQRT_R,           sizeof(S_FSQRT_R),          4, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {10, PATCH_REX_B, 0}, {13, PATCH_MODRM_RM, 0} } },
+    { S_I2F_R,             sizeof(S_I2F_R),            4, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 0}, {9, PATCH_MODRM_RM, 0} } },
+    { S_F2I_R,             sizeof(S_F2I_R),            4, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_R, 0}, {9, PATCH_MODRM_REG, 0} } },
+    { S_FCMP_JE,           sizeof(S_FCMP_JE),          5, { {1, PATCH_REX_B, 0}, {4, PATCH_MODRM_RM, 0}, {6, PATCH_REX_B, 1}, {9, PATCH_MODRM_RM, 1}, {16, PATCH_REL32_JMP, 2} } },
+    { S_FCMP_JNE,          sizeof(S_FCMP_JNE),         5, { {1, PATCH_REX_B, 0}, {4, PATCH_MODRM_RM, 0}, {6, PATCH_REX_B, 1}, {9, PATCH_MODRM_RM, 1}, {16, PATCH_REL32_JMP, 2} } },
+    { S_FCMP_JB,           sizeof(S_FCMP_JB),          5, { {1, PATCH_REX_B, 0}, {4, PATCH_MODRM_RM, 0}, {6, PATCH_REX_B, 1}, {9, PATCH_MODRM_RM, 1}, {16, PATCH_REL32_JMP, 2} } },
+    { S_FCMP_JBE,          sizeof(S_FCMP_JBE),         5, { {1, PATCH_REX_B, 0}, {4, PATCH_MODRM_RM, 0}, {6, PATCH_REX_B, 1}, {9, PATCH_MODRM_RM, 1}, {16, PATCH_REL32_JMP, 2} } },
+    { S_FCMP_JA,           sizeof(S_FCMP_JA),          5, { {1, PATCH_REX_B, 0}, {4, PATCH_MODRM_RM, 0}, {6, PATCH_REX_B, 1}, {9, PATCH_MODRM_RM, 1}, {16, PATCH_REL32_JMP, 2} } },
+    { S_FCMP_JAE,          sizeof(S_FCMP_JAE),         5, { {1, PATCH_REX_B, 0}, {4, PATCH_MODRM_RM, 0}, {6, PATCH_REX_B, 1}, {9, PATCH_MODRM_RM, 1}, {16, PATCH_REL32_JMP, 2} } },
+    { S_FTEST_JZ,          sizeof(S_FTEST_JZ),         3, { {0, PATCH_REX_R, 0}, {2, PATCH_MODRM_REG, 0}, {8, PATCH_REL32_JMP, 1} } },
+    { S_FTEST_JNZ,         sizeof(S_FTEST_JNZ),        3, { {0, PATCH_REX_R, 0}, {2, PATCH_MODRM_REG, 0}, {8, PATCH_REL32_JMP, 1} } },
+    { S_FSET_EQ,           sizeof(S_FSET_EQ),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
+    { S_FSET_NE,           sizeof(S_FSET_NE),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
+    { S_FSET_LT,           sizeof(S_FSET_LT),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
+    { S_FSET_LE,           sizeof(S_FSET_LE),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
+    { S_FSET_GT,           sizeof(S_FSET_GT),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
+    { S_FSET_GE,           sizeof(S_FSET_GE),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
+    { S_STR8_GET,          sizeof(S_STR8_GET),         6, { {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_REG, 1}, {3, PATCH_REX_R, 2}, {5, PATCH_MODRM_REG, 2}, {18, PATCH_REX_B, 0}, {20, PATCH_MODRM_RM, 0} } },
+#if defined(_WIN32)
+    { S_CALL_I64_1,        sizeof(S_CALL_I64_1),       5, { {8, PATCH_REX_R, 1}, {10, PATCH_MODRM_REG, 1}, {13, PATCH_IMM64, 2}, {31, PATCH_REX_B, 0}, {33, PATCH_MODRM_RM, 0} } }
+#else
+    { S_CALL_I64_1,        sizeof(S_CALL_I64_1),       5, { {10, PATCH_REX_R, 1}, {12, PATCH_MODRM_REG, 1}, {15, PATCH_IMM64, 2}, {35, PATCH_REX_B, 0}, {37, PATCH_MODRM_RM, 0} } }
+#endif
 };
 
 } // namespace Geemeth

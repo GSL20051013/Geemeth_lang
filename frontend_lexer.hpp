@@ -1,6 +1,8 @@
 #pragma once
+#include <bit>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -8,10 +10,10 @@ namespace Geemeth {
 
 enum class Tok : uint8_t {
     Eof = 0, Newline, Indent, Dedent,
-    Ident, IntLit, StrLit,
-    Def, Class, Return, Pass, While, For, In, Range, If, Elif, Else, Break,
+    Ident, IntLit, FloatLit, StrLit,
+    Def, Class, Return, Pass, While, For, In, Range, If, Elif, Else, Break, Continue,
     True, False, And, Or, Not,
-    Print, Input, IntCast, Len,
+    Print, Input, IntCast, FloatCast, Len,
     Assign, PlusAssign, MinusAssign,
     Plus, Minus, Star, Slash, Percent,
     Eq, Ne, Lt, Le, Gt, Ge,
@@ -21,7 +23,7 @@ enum class Tok : uint8_t {
 struct Token {
     Tok type{Tok::Eof};
     std::string text;
-    int64_t val{0};
+    int64_t val{0}; // int64, bit_cast<int64_t>(double) for FloatLit
 };
 
 class Lexer {
@@ -97,9 +99,28 @@ public:
             if (c == '>') { toks.push_back(match('=') ? Token{Tok::Ge, ">=", 0} : Token{Tok::Gt, ">", 0}); continue; }
 
             if (std::isdigit(static_cast<unsigned char>(c))) {
+                size_t start = pos - 1;
                 int64_t v = c - '0';
                 while (std::isdigit(static_cast<unsigned char>(peek()))) v = v * 10 + (advance() - '0');
-                toks.push_back({Tok::IntLit, "", v});
+                bool is_float = false;
+                if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peek(1)))) {
+                    is_float = true;
+                    advance();
+                    while (std::isdigit(static_cast<unsigned char>(peek()))) advance();
+                }
+                if (peek() == 'e' || peek() == 'E') {
+                    is_float = true;
+                    advance();
+                    if (peek() == '+' || peek() == '-') advance();
+                    while (std::isdigit(static_cast<unsigned char>(peek()))) advance();
+                }
+                if (is_float) {
+                    std::string fstr = src.substr(start, pos - start);
+                    double d = std::strtod(fstr.c_str(), nullptr);
+                    toks.push_back({Tok::FloatLit, "", std::bit_cast<int64_t>(d)});
+                } else {
+                    toks.push_back({Tok::IntLit, "", v});
+                }
                 continue;
             }
 
@@ -107,27 +128,29 @@ public:
                 size_t start = pos - 1;
                 while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_') advance();
                 std::string s = src.substr(start, pos - start);
-                if (s == "def")         toks.push_back({Tok::Def, s, 0});
-                else if (s == "class")  toks.push_back({Tok::Class, s, 0});
-                else if (s == "return") toks.push_back({Tok::Return, s, 0});
-                else if (s == "pass")   toks.push_back({Tok::Pass, s, 0});
-                else if (s == "while")  toks.push_back({Tok::While, s, 0});
-                else if (s == "for")    toks.push_back({Tok::For, s, 0});
-                else if (s == "in")     toks.push_back({Tok::In, s, 0});
-                else if (s == "range")  toks.push_back({Tok::Range, s, 0});
-                else if (s == "if")     toks.push_back({Tok::If, s, 0});
-                else if (s == "elif")   toks.push_back({Tok::Elif, s, 0});
-                else if (s == "else")   toks.push_back({Tok::Else, s, 0});
-                else if (s == "break")  toks.push_back({Tok::Break, s, 0});
-                else if (s == "True")   toks.push_back({Tok::True, s, 1});
-                else if (s == "False")  toks.push_back({Tok::False, s, 0});
-                else if (s == "and")    toks.push_back({Tok::And, s, 0});
-                else if (s == "or")     toks.push_back({Tok::Or, s, 0});
-                else if (s == "not")    toks.push_back({Tok::Not, s, 0});
-                else if (s == "print")  toks.push_back({Tok::Print, s, 0});
-                else if (s == "input")  toks.push_back({Tok::Input, s, 0});
-                else if (s == "int")    toks.push_back({Tok::IntCast, s, 0});
-                else if (s == "len")    toks.push_back({Tok::Len, s, 0});
+                if (s == "def")           toks.push_back({Tok::Def, s, 0});
+                else if (s == "class")    toks.push_back({Tok::Class, s, 0});
+                else if (s == "return")   toks.push_back({Tok::Return, s, 0});
+                else if (s == "pass")     toks.push_back({Tok::Pass, s, 0});
+                else if (s == "while")    toks.push_back({Tok::While, s, 0});
+                else if (s == "for")      toks.push_back({Tok::For, s, 0});
+                else if (s == "in")       toks.push_back({Tok::In, s, 0});
+                else if (s == "range")    toks.push_back({Tok::Range, s, 0});
+                else if (s == "if")       toks.push_back({Tok::If, s, 0});
+                else if (s == "elif")     toks.push_back({Tok::Elif, s, 0});
+                else if (s == "else")     toks.push_back({Tok::Else, s, 0});
+                else if (s == "break")    toks.push_back({Tok::Break, s, 0});
+                else if (s == "continue") toks.push_back({Tok::Continue, s, 0});
+                else if (s == "True")     toks.push_back({Tok::True, s, 1});
+                else if (s == "False")    toks.push_back({Tok::False, s, 0});
+                else if (s == "and")      toks.push_back({Tok::And, s, 0});
+                else if (s == "or")       toks.push_back({Tok::Or, s, 0});
+                else if (s == "not")      toks.push_back({Tok::Not, s, 0});
+                else if (s == "print")    toks.push_back({Tok::Print, s, 0});
+                else if (s == "input")    toks.push_back({Tok::Input, s, 0});
+                else if (s == "int")      toks.push_back({Tok::IntCast, s, 0});
+                else if (s == "float")    toks.push_back({Tok::FloatCast, s, 0});
+                else if (s == "len")      toks.push_back({Tok::Len, s, 0});
                 else toks.push_back({Tok::Ident, s, 0});
                 continue;
             }
