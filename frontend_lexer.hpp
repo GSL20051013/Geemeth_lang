@@ -11,7 +11,7 @@ namespace Geemeth {
 enum class Tok : uint8_t {
     Eof = 0, Newline, Indent, Dedent,
     Ident, IntLit, FloatLit, StrLit,
-    Def, Class, Return, Pass, While, For, In, Range, If, Elif, Else, Break, Continue,
+    Def, Class, Return, Pass, While, For, PFor, In, Range, If, Elif, Else, Break, Continue,
     True, False, And, Or, Not,
     Print, Input, IntCast, FloatCast, Len,
     Assign, PlusAssign, MinusAssign,
@@ -23,7 +23,7 @@ enum class Tok : uint8_t {
 struct Token {
     Tok type{Tok::Eof};
     std::string text;
-    int64_t val{0}; // int64, bit_cast<int64_t>(double) for FloatLit
+    int64_t val{0};
 };
 
 class Lexer {
@@ -134,6 +134,7 @@ public:
                 else if (s == "pass")     toks.push_back({Tok::Pass, s, 0});
                 else if (s == "while")    toks.push_back({Tok::While, s, 0});
                 else if (s == "for")      toks.push_back({Tok::For, s, 0});
+                else if (s == "pfor")     toks.push_back({Tok::PFor, s, 0});
                 else if (s == "in")       toks.push_back({Tok::In, s, 0});
                 else if (s == "range")    toks.push_back({Tok::Range, s, 0});
                 else if (s == "if")       toks.push_back({Tok::If, s, 0});

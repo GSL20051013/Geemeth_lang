@@ -150,7 +150,10 @@ struct ListAllocator {
     std::vector<int64_t*> chunks;
     ~ListAllocator() { for (int64_t* p : chunks) delete[] p; }
 };
-inline ListAllocator& list_alloc() noexcept { static ListAllocator inst; return inst; }
+inline ListAllocator& list_alloc() noexcept {
+    thread_local ListAllocator inst;
+    return inst;
+}
 
 extern "C" {
     inline int64_t gsl_bridge_input() noexcept {

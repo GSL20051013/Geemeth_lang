@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -52,6 +53,7 @@ struct Val {
     int64_t imm{0};
     int     cls_idx{-1};
     ValType type{TY_INT};
+    bool    u31{false}; // statically proven in [0, 0x7FFFFFFF]
 };
 
 struct FuncContext {
@@ -60,9 +62,13 @@ struct FuncContext {
     std::unordered_map<std::string, uint8_t> var_slots;
     std::unordered_map<std::string, int>     var_cls;
     std::unordered_map<std::string, ValType> var_types;
+    std::array<bool, 192> slot_u31{};
     uint8_t next_var_slot{0};
+    uint8_t min_spill_slot{7};
+    bool in_pfor_worker{false};
     uint8_t next_obj_slot{64};
     uint8_t next_temp_slot{128};
+    std::vector<uint8_t>  free_var_slots;
     std::vector<uint32_t> break_stack;
     std::vector<uint32_t> continue_stack;
 };

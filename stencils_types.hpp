@@ -7,8 +7,11 @@ enum PatchKind : uint8_t {
     PATCH_NONE = 0,
     PATCH_REX_R,
     PATCH_REX_B,
+    PATCH_REX_X,
     PATCH_MODRM_REG,
     PATCH_MODRM_RM,
+    PATCH_SIB_INDEX,
+    PATCH_SIB_BASE,
     PATCH_OP_ADD_REG,
     PATCH_IMM8,
     PATCH_IMM32,
@@ -31,6 +34,11 @@ struct StencilEntry {
     uint8_t        length;
     uint8_t        reloc_count;
     PatchReloc     relocs[20];
+};
+
+struct FixedStencil {
+    const uint8_t* bytes;
+    uint8_t        length;
 };
 
 enum Opcode : uint8_t {
@@ -98,7 +106,7 @@ enum Opcode : uint8_t {
     OP_CALL_I64_2,
     OP_RET_VAL,
     OP_RET_VOID,
-    // Float (f64) & ShortString (<=8 bytes)
+    // 65..88: Float (f64) & ShortString (str8)
     OP_FADD_RR,
     OP_FSUB_RR,
     OP_FMUL_RR,
@@ -122,7 +130,17 @@ enum Opcode : uint8_t {
     OP_FSET_GT,
     OP_FSET_GE,
     OP_STR8_GET,
-    OP_CALL_I64_1
+    OP_CALL_I64_1,
+    // 89..97: Fused & Branchless U31 Fast-Path Stencils
+    OP_ADD3_RR,
+    OP_DIV_CONST_U32_FAST,
+    OP_MOD_CONST_U32_FAST,
+    OP_MOD_CONST_INPLACE_FAST,
+    OP_MOD_POW2_U32_FAST,
+    OP_MOD_Z_JMP_FAST,
+    OP_MOD_NZ_JMP_FAST,
+    OP_PTR_ARR_GET,
+    OP_PTR_ARR_SET
 };
 
 } // namespace Geemeth

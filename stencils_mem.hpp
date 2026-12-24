@@ -88,19 +88,36 @@ static const uint8_t S_ARR_SET[] = {
     0x48, 0x89, 0x0C, 0xD0
 };
 
+// Fused obj.field[idx] for FLD_WORD heap list pointer at [r_obj + slot_off*8]
+static const uint8_t S_PTR_ARR_GET[] = {
+    0x48, 0x89, 0xC2,                         // 0:  mov rdx, r_obj
+    0x48, 0x8B, 0x82, 0,0,0,0,                // 3:  mov rax, [rdx + slot_off*8]
+    0x48, 0x89, 0xC2,                         // 10: mov rdx, r_idx
+    0x48, 0x8B, 0x04, 0xD0,                   // 13: mov rax, [rax + rdx*8]
+    0x48, 0x89, 0xC0                          // 17: mov r_dst, rax
+};
+
+static const uint8_t S_PTR_ARR_SET[] = {
+    0x40, 0x50,                               // 0:  push r_src
+    0x48, 0x89, 0xC2,                         // 2:  mov rdx, r_obj
+    0x48, 0x8B, 0x82, 0,0,0,0,                // 5:  mov rax, [rdx + slot_off*8]
+    0x48, 0x89, 0xC2,                         // 12: mov rdx, r_idx
+    0x59,                                     // 15: pop rcx
+    0x48, 0x89, 0x0C, 0xD0                    // 16: mov [rax + rdx*8], rcx
+};
+
 static const uint8_t S_LEN_ARR[] = {
     0x48, 0x89, 0xC2,
     0x48, 0x8B, 0x42, 0xF8
 };
 
-// Packed 8-char shortstring char indexing: (r_str >> (r_idx * 8)) & 0xFF
 static const uint8_t S_STR8_GET[] = {
-    0x48, 0x89, 0xC0,                         // 0:  mov rax, r_str
-    0x48, 0x89, 0xC1,                         // 3:  mov rcx, r_idx
-    0x48, 0xC1, 0xE1, 0x03,                   // 6:  shl rcx, 3
-    0x48, 0xD3, 0xE8,                         // 10: shr rax, cl
-    0x25, 0xFF, 0x00, 0x00, 0x00,             // 13: and eax, 0xFF
-    0x48, 0x89, 0xC0                          // 18: mov r_dst, rax
+    0x48, 0x89, 0xC0,
+    0x48, 0x89, 0xC1,
+    0x48, 0xC1, 0xE1, 0x03,
+    0x48, 0xD3, 0xE8,
+    0x25, 0xFF, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xC0
 };
 
 } // namespace Geemeth

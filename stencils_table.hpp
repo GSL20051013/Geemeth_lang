@@ -6,6 +6,52 @@
 
 namespace Geemeth {
 
+inline const FixedStencil PROLOGUE_TABLE[2][8] = {
+    {
+        { S_PROLOGUE_0_0, sizeof(S_PROLOGUE_0_0) },
+        { S_PROLOGUE_0_1, sizeof(S_PROLOGUE_0_1) },
+        { S_PROLOGUE_0_2, sizeof(S_PROLOGUE_0_2) },
+        { S_PROLOGUE_0_3, sizeof(S_PROLOGUE_0_3) },
+        { S_PROLOGUE_0_4, sizeof(S_PROLOGUE_0_4) },
+        { S_PROLOGUE_0_5, sizeof(S_PROLOGUE_0_5) },
+        { S_PROLOGUE_0_6, sizeof(S_PROLOGUE_0_6) },
+        { S_PROLOGUE_0_7, sizeof(S_PROLOGUE_0_7) }
+    },
+    {
+        { S_PROLOGUE_1_0, sizeof(S_PROLOGUE_1_0) },
+        { S_PROLOGUE_1_1, sizeof(S_PROLOGUE_1_1) },
+        { S_PROLOGUE_1_2, sizeof(S_PROLOGUE_1_2) },
+        { S_PROLOGUE_1_3, sizeof(S_PROLOGUE_1_3) },
+        { S_PROLOGUE_1_4, sizeof(S_PROLOGUE_1_4) },
+        { S_PROLOGUE_1_5, sizeof(S_PROLOGUE_1_5) },
+        { S_PROLOGUE_1_6, sizeof(S_PROLOGUE_1_6) },
+        { S_PROLOGUE_1_7, sizeof(S_PROLOGUE_1_7) }
+    }
+};
+
+inline const FixedStencil EPILOGUE_TABLE[2][8] = {
+    {
+        { S_EPILOGUE_0_0, sizeof(S_EPILOGUE_0_0) },
+        { S_EPILOGUE_0_1, sizeof(S_EPILOGUE_0_1) },
+        { S_EPILOGUE_0_2, sizeof(S_EPILOGUE_0_2) },
+        { S_EPILOGUE_0_3, sizeof(S_EPILOGUE_0_3) },
+        { S_EPILOGUE_0_4, sizeof(S_EPILOGUE_0_4) },
+        { S_EPILOGUE_0_5, sizeof(S_EPILOGUE_0_5) },
+        { S_EPILOGUE_0_6, sizeof(S_EPILOGUE_0_6) },
+        { S_EPILOGUE_0_7, sizeof(S_EPILOGUE_0_7) }
+    },
+    {
+        { S_EPILOGUE_1_0, sizeof(S_EPILOGUE_1_0) },
+        { S_EPILOGUE_1_1, sizeof(S_EPILOGUE_1_1) },
+        { S_EPILOGUE_1_2, sizeof(S_EPILOGUE_1_2) },
+        { S_EPILOGUE_1_3, sizeof(S_EPILOGUE_1_3) },
+        { S_EPILOGUE_1_4, sizeof(S_EPILOGUE_1_4) },
+        { S_EPILOGUE_1_5, sizeof(S_EPILOGUE_1_5) },
+        { S_EPILOGUE_1_6, sizeof(S_EPILOGUE_1_6) },
+        { S_EPILOGUE_1_7, sizeof(S_EPILOGUE_1_7) }
+    }
+};
+
 inline const StencilEntry STENCIL_TABLE[256] = {
     {},
     { S_LOAD_IMM32_R,      sizeof(S_LOAD_IMM32_R),      3, { {0, PATCH_REX_B, 0}, {1, PATCH_OP_ADD_REG, 0}, {2, PATCH_IMM32, 1} } },
@@ -64,18 +110,18 @@ inline const StencilEntry STENCIL_TABLE[256] = {
     { S_NOT_R,             sizeof(S_NOT_R),            6, { {0, PATCH_REX_R, 1}, {0, PATCH_REX_B, 1}, {2, PATCH_MODRM_REG, 1}, {2, PATCH_MODRM_RM, 1}, {6, PATCH_REX_R, 0}, {9, PATCH_MODRM_REG, 0} } },
     { S_JMP,               sizeof(S_JMP),              1, { {1, PATCH_REL32_JMP, 0} } },
 #if defined(_WIN32)
-    { S_INPUT_I64,         sizeof(S_INPUT_I64),        3, { {10, PATCH_IMM64, 0}, {28, PATCH_REX_B, 1}, {30, PATCH_MODRM_RM, 1} } },
+    { S_INPUT_I64,         sizeof(S_INPUT_I64),        3, { {10, PATCH_IMM64, 0}, {36, PATCH_REX_B, 1}, {38, PATCH_MODRM_RM, 1} } },
     { S_PRINT_I64,         sizeof(S_PRINT_I64),        3, { {8, PATCH_REX_R, 0}, {10, PATCH_MODRM_REG, 0}, {13, PATCH_IMM64, 1} } },
     { S_PRINT_STR,         sizeof(S_PRINT_STR),        2, { {10, PATCH_IMM64, 0}, {20, PATCH_IMM64, 1} } },
     { S_CALL_VOID,         sizeof(S_CALL_VOID),        1, { {10, PATCH_IMM64, 0} } },
-    { S_CALL,              sizeof(S_CALL),             4, { {11, PATCH_DISP32_CTX, 0}, {17, PATCH_IMM64, 1}, {38, PATCH_REX_B, 2}, {40, PATCH_MODRM_RM, 2} } },
-    { S_CALL_I64_2,        sizeof(S_CALL_I64_2),       7, { {8, PATCH_REX_R, 1}, {10, PATCH_MODRM_REG, 1}, {12, PATCH_REX_R, 2}, {14, PATCH_MODRM_REG, 2}, {18, PATCH_IMM64, 3}, {36, PATCH_REX_B, 0}, {38, PATCH_MODRM_RM, 0} } },
+    { S_CALL,              sizeof(S_CALL),             4, { {11, PATCH_DISP32_CTX, 0}, {17, PATCH_IMM64, 1}, {43, PATCH_REX_B, 2}, {45, PATCH_MODRM_RM, 2} } },
+    { S_CALL_I64_2,        sizeof(S_CALL_I64_2),       7, { {8, PATCH_REX_R, 1}, {10, PATCH_MODRM_REG, 1}, {12, PATCH_REX_R, 2}, {14, PATCH_MODRM_REG, 2}, {18, PATCH_IMM64, 3}, {44, PATCH_REX_B, 0}, {46, PATCH_MODRM_RM, 0} } },
 #else
     { S_INPUT_I64,         sizeof(S_INPUT_I64),        3, { {12, PATCH_IMM64, 0}, {32, PATCH_REX_B, 1}, {34, PATCH_MODRM_RM, 1} } },
     { S_PRINT_I64,         sizeof(S_PRINT_I64),        3, { {10, PATCH_REX_R, 0}, {12, PATCH_MODRM_REG, 0}, {15, PATCH_IMM64, 1} } },
     { S_PRINT_STR,         sizeof(S_PRINT_STR),        2, { {12, PATCH_IMM64, 0}, {22, PATCH_IMM64, 1} } },
     { S_CALL_VOID,         sizeof(S_CALL_VOID),        1, { {12, PATCH_IMM64, 0} } },
-    { S_CALL,              sizeof(S_CALL),             4, { {13, PATCH_DISP32_CTX, 0}, {19, PATCH_IMM64, 1}, {42, PATCH_REX_B, 2}, {44, PATCH_MODRM_RM, 2} } },
+    { S_CALL,              sizeof(S_CALL),             4, { {13, PATCH_DISP32_CTX, 0}, {19, PATCH_IMM64, 1}, {47, PATCH_REX_B, 2}, {49, PATCH_MODRM_RM, 2} } },
     { S_CALL_I64_2,        sizeof(S_CALL_I64_2),       7, { {10, PATCH_REX_R, 1}, {12, PATCH_MODRM_REG, 1}, {14, PATCH_REX_R, 2}, {16, PATCH_MODRM_REG, 2}, {20, PATCH_IMM64, 3}, {40, PATCH_REX_B, 0}, {42, PATCH_MODRM_RM, 0} } },
 #endif
     { S_RET_VAL,           sizeof(S_RET_VAL),          2, { {0, PATCH_REX_R, 0}, {2, PATCH_MODRM_REG, 0} } },
@@ -105,10 +151,20 @@ inline const StencilEntry STENCIL_TABLE[256] = {
     { S_FSET_GE,           sizeof(S_FSET_GE),          6, { {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_RM, 1}, {6, PATCH_REX_B, 2}, {9, PATCH_MODRM_RM, 2}, {17, PATCH_REX_R, 0}, {20, PATCH_MODRM_REG, 0} } },
     { S_STR8_GET,          sizeof(S_STR8_GET),         6, { {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_REG, 1}, {3, PATCH_REX_R, 2}, {5, PATCH_MODRM_REG, 2}, {18, PATCH_REX_B, 0}, {20, PATCH_MODRM_RM, 0} } },
 #if defined(_WIN32)
-    { S_CALL_I64_1,        sizeof(S_CALL_I64_1),       5, { {8, PATCH_REX_R, 1}, {10, PATCH_MODRM_REG, 1}, {13, PATCH_IMM64, 2}, {31, PATCH_REX_B, 0}, {33, PATCH_MODRM_RM, 0} } }
+    { S_CALL_I64_1,        sizeof(S_CALL_I64_1),       5, { {8, PATCH_REX_R, 1}, {10, PATCH_MODRM_REG, 1}, {13, PATCH_IMM64, 2}, {39, PATCH_REX_B, 0}, {41, PATCH_MODRM_RM, 0} } },
 #else
-    { S_CALL_I64_1,        sizeof(S_CALL_I64_1),       5, { {10, PATCH_REX_R, 1}, {12, PATCH_MODRM_REG, 1}, {15, PATCH_IMM64, 2}, {35, PATCH_REX_B, 0}, {37, PATCH_MODRM_RM, 0} } }
+    { S_CALL_I64_1,        sizeof(S_CALL_I64_1),       5, { {10, PATCH_REX_R, 1}, {12, PATCH_MODRM_REG, 1}, {15, PATCH_IMM64, 2}, {35, PATCH_REX_B, 0}, {37, PATCH_MODRM_RM, 0} } },
 #endif
+    // 89..97: Fused & Branchless U31 Fast-Path Stencils
+    { S_ADD3_RR,                sizeof(S_ADD3_RR),                6, { {0, PATCH_REX_R, 0}, {0, PATCH_REX_B, 1}, {0, PATCH_REX_X, 2}, {2, PATCH_MODRM_REG, 0}, {3, PATCH_SIB_BASE, 1}, {3, PATCH_SIB_INDEX, 2} } },
+    { S_DIV_CONST_U32_FAST,     sizeof(S_DIV_CONST_U32_FAST),     6, { {1, PATCH_IMM32, 3}, {5, PATCH_REX_B, 1}, {8, PATCH_MODRM_RM, 1}, {12, PATCH_IMM8, 4}, {13, PATCH_REX_B, 0}, {15, PATCH_MODRM_RM, 0} } },
+    { S_MOD_CONST_U32_FAST,     sizeof(S_MOD_CONST_U32_FAST),    11, { {1, PATCH_IMM32, 3}, {5, PATCH_REX_B, 1}, {8, PATCH_MODRM_RM, 1}, {12, PATCH_IMM8, 4}, {15, PATCH_IMM32, 2}, {19, PATCH_REX_B, 0}, {19, PATCH_REX_R, 1}, {21, PATCH_MODRM_RM, 0}, {21, PATCH_MODRM_REG, 1}, {22, PATCH_REX_B, 0}, {24, PATCH_MODRM_RM, 0} } },
+    { S_MOD_CONST_INPLACE_FAST, sizeof(S_MOD_CONST_INPLACE_FAST), 7, { {1, PATCH_IMM32, 2}, {5, PATCH_REX_B, 0}, {8, PATCH_MODRM_RM, 0}, {12, PATCH_IMM8, 3}, {15, PATCH_IMM32, 1}, {19, PATCH_REX_B, 0}, {21, PATCH_MODRM_RM, 0} } },
+    { S_MOD_POW2_U32_FAST,      sizeof(S_MOD_POW2_U32_FAST),      7, { {0, PATCH_REX_B, 0}, {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_RM, 0}, {2, PATCH_MODRM_REG, 1}, {3, PATCH_REX_B, 0}, {5, PATCH_MODRM_RM, 0}, {6, PATCH_IMM32, 2} } },
+    { S_MOD_Z_JMP_FAST,         sizeof(S_MOD_Z_JMP_FAST),         5, { {0, PATCH_REX_B, 0}, {2, PATCH_MODRM_RM, 0}, {3, PATCH_IMM32, 1}, {8, PATCH_IMM32, 2}, {14, PATCH_REL32_JMP, 3} } },
+    { S_MOD_NZ_JMP_FAST,        sizeof(S_MOD_NZ_JMP_FAST),        5, { {0, PATCH_REX_B, 0}, {2, PATCH_MODRM_RM, 0}, {3, PATCH_IMM32, 1}, {8, PATCH_IMM32, 2}, {14, PATCH_REL32_JMP, 3} } },
+    { S_PTR_ARR_GET,            sizeof(S_PTR_ARR_GET),            7, { {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_REG, 1}, {6, PATCH_DISP32_CTX, 2}, {10, PATCH_REX_R, 3}, {12, PATCH_MODRM_REG, 3}, {17, PATCH_REX_B, 0}, {19, PATCH_MODRM_RM, 0} } },
+    { S_PTR_ARR_SET,            sizeof(S_PTR_ARR_SET),            7, { {0, PATCH_REX_B, 3}, {1, PATCH_OP_ADD_REG, 3}, {2, PATCH_REX_R, 0}, {4, PATCH_MODRM_REG, 0}, {8, PATCH_DISP32_CTX, 1}, {12, PATCH_REX_R, 2}, {14, PATCH_MODRM_REG, 2} } }
 };
 
 } // namespace Geemeth

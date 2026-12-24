@@ -3,8 +3,12 @@
 #include "runtime_io.hpp"
 #include "runtime_ir.hpp"
 #include "runtime_arena.hpp"
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -14,41 +18,250 @@
 
 namespace Geemeth {
 
+class WorkerPool {
+    std::vector<std::thread>          threads;
+    std::vector<std::vector<int64_t>> thread_stacks;
+    std::vector<int64_t>              per_thread_reds; // 32 slots per thread (256-byte stride)
+
+    std::mutex              mtx;
+    std::condition_variable cv;
+    uint64_t                epoch{0};
+    bool                    stop_all{false};
+    std::atomic<bool>       active{false};
+    std::atomic<size_t>     workers_done{0};
+
+    JITFunc               job_fn{nullptr};
+    std::atomic<int64_t>  job_next{0};
+    int64_t               job_stop{0};
+    int64_t               job_grain{512};
+    const int64_t*        job_caps{nullptr};
+    int64_t               job_num_caps{0};
+    int64_t               job_num_reds{0};
+    uint64_t              job_float_mask{0};
+
+    void run_grains(size_t tid) noexcept {
+        int64_t* wctx = thread_stacks[tid].data();
+        if (job_num_caps > 0) {
+            std::memcpy(&wctx[2], job_caps, static_cast<size_t>(job_num_caps) * sizeof(int64_t));
+        }
+
+        int64_t local_acc[32] = {};
+        while (true) {
+            int64_t s = job_next.fetch_add(job_grain, std::memory_order_relaxed);
+            if (s >= job_stop) break;
+            int64_t e = std::min(s + job_grain, job_stop);
+            wctx[0] = s;
+            wctx[1] = e;
+            job_fn(wctx);
+            for (int64_t r = 0; r < job_num_reds; ++r) {
+                if ((job_float_mask >> r) & 1ULL) {
+                    double cur_d, add_d;
+                    std::memcpy(&cur_d, &local_acc[r], 8);
+                    std::memcpy(&add_d, &wctx[2 + job_num_caps + r], 8);
+                    cur_d += add_d;
+                    std::memcpy(&local_acc[r], &cur_d, 8);
+                } else {
+                    local_acc[r] += wctx[2 + job_num_caps + r];
+                }
+            }
+        }
+        std::memcpy(&per_thread_reds[tid * 32], local_acc, static_cast<size_t>(job_num_reds) * sizeof(int64_t));
+    }
+
+public:
+    WorkerPool() {
+        unsigned hw = std::thread::hardware_concurrency();
+        size_t total_threads = (hw > 1) ? std::min<size_t>(hw, 32) : 1;
+        size_t bg = total_threads - 1;
+        thread_stacks.resize(total_threads, std::vector<int64_t>(8192, 0));
+        per_thread_reds.resize(total_threads * 32, 0);
+
+        for (size_t i = 0; i < bg; ++i) {
+            size_t tid = i + 1;
+            threads.emplace_back([this, tid]() {
+                uint64_t seen_epoch = 0;
+                while (true) {
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv.wait(lk, [&]() { return stop_all || epoch != seen_epoch; });
+                        if (stop_all) return;
+                        seen_epoch = epoch;
+                    }
+                    run_grains(tid);
+                    workers_done.fetch_add(1, std::memory_order_release);
+                }
+            });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop_all = true;
+            ++epoch;
+        }
+        cv.notify_all();
+        for (auto& th : threads) if (th.joinable()) th.join();
+    }
+
+    void parallel_for(int64_t* desc) noexcept {
+        int64_t start          = desc[0];
+        int64_t stop           = desc[1];
+        auto*   fn_slot        = reinterpret_cast<std::atomic<JITFunc>*>(desc[2]);
+        int64_t num_caps       = desc[3];
+        int64_t num_reds       = desc[4];
+        uint64_t float_mask    = static_cast<uint64_t>(desc[5]);
+        const int64_t* caps    = &desc[6];
+        int64_t* red_out       = &desc[6 + num_caps];
+
+        for (int64_t r = 0; r < num_reds; ++r) red_out[r] = 0;
+        if (stop <= start) return;
+
+        JITFunc fn = fn_slot->load(std::memory_order_acquire);
+        while (!fn) {
+            cpu_pause();
+            fn = fn_slot->load(std::memory_order_acquire);
+        }
+
+        int64_t total = stop - start;
+        if (total < 4096 || threads.empty() || active.exchange(true, std::memory_order_acquire)) {
+            alignas(64) int64_t seq_ctx[4096];
+            seq_ctx[0] = start;
+            seq_ctx[1] = stop;
+            if (num_caps > 0) {
+                std::memcpy(&seq_ctx[2], caps, static_cast<size_t>(num_caps) * sizeof(int64_t));
+            }
+            fn(seq_ctx);
+            if (num_reds > 0) {
+                std::memcpy(red_out, &seq_ctx[2 + num_caps], static_cast<size_t>(num_reds) * sizeof(int64_t));
+            }
+            return;
+        }
+
+        job_fn         = fn;
+        job_stop       = stop;
+        job_caps       = caps;
+        job_num_caps   = num_caps;
+        job_num_reds   = num_reds;
+        job_float_mask = float_mask;
+        size_t n_all   = threads.size() + 1;
+        job_grain      = std::clamp<int64_t>(total / static_cast<int64_t>(n_all * 16), 256, 8192);
+        job_next.store(start, std::memory_order_relaxed);
+        workers_done.store(0, std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ++epoch;
+        }
+        cv.notify_all();
+
+        run_grains(0);
+        while (workers_done.load(std::memory_order_acquire) < threads.size()) {
+            cpu_pause();
+        }
+
+        for (size_t t = 0; t < n_all; ++t) {
+            const int64_t* t_acc = &per_thread_reds[t * 32];
+            for (int64_t r = 0; r < num_reds; ++r) {
+                if ((float_mask >> r) & 1ULL) {
+                    double cur_d, add_d;
+                    std::memcpy(&cur_d, &red_out[r], 8);
+                    std::memcpy(&add_d, &t_acc[r], 8);
+                    cur_d += add_d;
+                    std::memcpy(&red_out[r], &cur_d, 8);
+                } else {
+                    red_out[r] += t_acc[r];
+                }
+            }
+        }
+        active.store(false, std::memory_order_release);
+    }
+};
+
+inline WorkerPool*& active_worker_pool() noexcept {
+    static WorkerPool* pool = nullptr;
+    return pool;
+}
+
+extern "C" inline void gsl_bridge_pfor(int64_t* desc) noexcept {
+    if (active_worker_pool()) active_worker_pool()->parallel_for(desc);
+}
+
 class ExecutionEngine {
 public:
-    DualMappedArena arena;
-    std::vector<std::atomic<JITFunc>> fn_table;
-    std::atomic<size_t> next_job{0};
-    std::thread         jit_threads[2];
+    DualMappedArena                  arena;
+    std::deque<std::atomic<JITFunc>> fn_table;
+    std::atomic<size_t>              next_job{0};
+    std::thread                      jit_threads[2];
+    WorkerPool                       pool;
 
-    explicit ExecutionEngine(size_t num_funcs) : fn_table(num_funcs) {
-        for (auto& f : fn_table) f.store(nullptr, std::memory_order_relaxed);
+    explicit ExecutionEngine(size_t initial_funcs = 1) {
+        for (size_t i = 0; i < initial_funcs; ++i) fn_table.emplace_back(nullptr);
+        active_worker_pool() = &pool;
     }
 
     ~ExecutionEngine() {
         for (auto& th : jit_threads) if (th.joinable()) th.join();
+        if (active_worker_pool() == &pool) active_worker_pool() = nullptr;
+    }
+
+    uint64_t ensure_fn_slot(size_t idx) {
+        while (fn_table.size() <= idx) fn_table.emplace_back(nullptr);
+        return reinterpret_cast<uint64_t>(&fn_table[idx]);
     }
 
     JITFunc patch_function(const FunctionUnit& fn) noexcept {
         const auto& program = fn.lines;
-        std::vector<size_t> line_offsets(program.size() + 1, 0);
+        struct JumpReloc { size_t patch_offset; size_t target_line; };
+        thread_local std::vector<size_t>    line_offsets;
+        thread_local std::vector<JumpReloc> pending_jumps;
+        line_offsets.assign(program.size() + 1, 0);
+        pending_jumps.clear();
 
-        size_t total_size = sizeof(S_PROLOGUE) + sizeof(S_EPILOGUE) + 8;
+        // Inspect minimal K (0..7 callee-saved var regs) and whether function makes calls
+        uint8_t k = 0;
+        bool has_calls = false;
+        size_t body_size = 0;
+
         for (const auto& line : program) {
             for (int i = 0; i < line.op_count; ++i) {
-                total_size += STENCIL_TABLE[line.opcodes[i]].length;
+                uint8_t op = line.opcodes[i];
+                const StencilEntry& st = STENCIL_TABLE[op];
+                body_size += st.length;
+
+                if (op == OP_CALL || op == OP_INPUT_I64 || op == OP_PRINT_I64 ||
+                    op == OP_PRINT_STR || op == OP_CALL_VOID || op == OP_CALL_I64_1 || op == OP_CALL_I64_2) {
+                    has_calls = true;
+                }
+                for (int r = 0; r < st.reloc_count; ++r) {
+                    const auto& reloc = st.relocs[r];
+                    if (reloc.kind == PATCH_REX_R || reloc.kind == PATCH_REX_B || reloc.kind == PATCH_REX_X ||
+                        reloc.kind == PATCH_MODRM_REG || reloc.kind == PATCH_MODRM_RM ||
+                        reloc.kind == PATCH_SIB_INDEX || reloc.kind == PATCH_SIB_BASE ||
+                        reloc.kind == PATCH_OP_ADD_REG) {
+                        uint64_t reg = line.operands[reloc.operand_idx];
+                        if (reg == 12 && k < 1) k = 1;
+                        else if (reg == 13 && k < 2) k = 2;
+                        else if (reg == 14 && k < 3) k = 3;
+                        else if (reg == 15 && k < 4) k = 4;
+                        else if (reg == 5  && k < 5) k = 5;
+                        else if (reg == 6  && k < 6) k = 6;
+                        else if (reg == 7  && k < 7) k = 7;
+                    }
+                }
             }
         }
+
+        const FixedStencil& pro = PROLOGUE_TABLE[has_calls ? 1 : 0][k];
+        const FixedStencil& epi = EPILOGUE_TABLE[has_calls ? 1 : 0][k];
+        size_t total_size = pro.length + body_size + epi.length + 8;
 
         size_t arena_off = arena.allocate(total_size);
         uint8_t* write_head = arena.rw_ptr + arena_off;
         size_t write_offset = 0;
 
-        std::memcpy(write_head + write_offset, S_PROLOGUE, sizeof(S_PROLOGUE));
-        write_offset += sizeof(S_PROLOGUE);
-
-        struct JumpReloc { size_t patch_offset; uint32_t target_line; };
-        std::vector<JumpReloc> pending_jumps;
+        std::memcpy(write_head + write_offset, pro.bytes, pro.length);
+        write_offset += pro.length;
 
         for (size_t l_idx = 0; l_idx < program.size(); ++l_idx) {
             line_offsets[l_idx] = write_offset;
@@ -56,7 +269,8 @@ public:
 
             uint8_t operand_cursor = 0;
             for (int i = 0; i < line.op_count; ++i) {
-                const StencilEntry& st = STENCIL_TABLE[line.opcodes[i]];
+                uint8_t op = line.opcodes[i];
+                const StencilEntry& st = STENCIL_TABLE[op];
                 std::memcpy(write_head + write_offset, st.bytes, st.length);
 
                 for (int r = 0; r < st.reloc_count; ++r) {
@@ -66,9 +280,12 @@ public:
 
                     switch (reloc.kind) {
                     case PATCH_REX_R:          patch_site[0] |= static_cast<uint8_t>(((val >> 3) & 1) << 2); break;
+                    case PATCH_REX_X:          patch_site[0] |= static_cast<uint8_t>(((val >> 3) & 1) << 1); break;
                     case PATCH_REX_B:          patch_site[0] |= static_cast<uint8_t>((val >> 3) & 1); break;
                     case PATCH_MODRM_REG:      patch_site[0] |= static_cast<uint8_t>((val & 7) << 3); break;
                     case PATCH_MODRM_RM:       patch_site[0] |= static_cast<uint8_t>(val & 7); break;
+                    case PATCH_SIB_INDEX:      patch_site[0] |= static_cast<uint8_t>((val & 7) << 3); break;
+                    case PATCH_SIB_BASE:       patch_site[0] |= static_cast<uint8_t>(val & 7); break;
                     case PATCH_OP_ADD_REG:     patch_site[0] = static_cast<uint8_t>(patch_site[0] + (val & 7)); break;
                     case PATCH_IMM8:           patch_site[0] = static_cast<uint8_t>(val); break;
                     case PATCH_IMM32: {
@@ -90,20 +307,26 @@ public:
                         break;
                     }
                     case PATCH_REL32_JMP:
-                        pending_jumps.push_back({ write_offset + reloc.code_offset, static_cast<uint32_t>(val) });
+                        pending_jumps.push_back({ write_offset + reloc.code_offset, static_cast<size_t>(val) });
                         break;
                     default: break;
                     }
+                }
+                if (op == OP_RET_VAL) {
+                    pending_jumps.push_back({ write_offset + 4, program.size() });
+                } else if (op == OP_RET_VOID) {
+                    pending_jumps.push_back({ write_offset + 3, program.size() });
                 }
                 operand_cursor += st.reloc_count;
                 write_offset += st.length;
             }
         }
-        line_offsets[program.size()] = write_offset;
 
+        // Fallback xor eax, eax placed BEFORE the shared epilogue target so OP_RET_VAL preserves RAX
         write_head[write_offset++] = 0x31;
         write_head[write_offset++] = 0xC0;
-        std::memcpy(write_head + write_offset, S_EPILOGUE, sizeof(S_EPILOGUE));
+        line_offsets[program.size()] = write_offset;
+        std::memcpy(write_head + write_offset, epi.bytes, epi.length);
 
         for (const auto& jmp : pending_jumps) {
             size_t target_off = line_offsets[jmp.target_line];
@@ -115,11 +338,11 @@ public:
     }
 
     void compile_and_run(const std::vector<FunctionUnit>& funcs, int64_t* stack_base) {
+        while (fn_table.size() < funcs.size()) fn_table.emplace_back(nullptr);
         next_job.store(0, std::memory_order_relaxed);
-        std::atomic<size_t> done_jobs{0};
 
         for (int core = 0; core < 2; ++core) {
-            jit_threads[core] = std::thread([this, &funcs, &done_jobs, core]() {
+            jit_threads[core] = std::thread([this, &funcs, core]() {
 #if defined(__GLIBC__) && !defined(__ANDROID__)
                 cpu_set_t cpuset;
                 CPU_ZERO(&cpuset);
@@ -132,15 +355,16 @@ public:
                     size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= funcs.size()) break;
                     fn_table[idx].store(patch_function(funcs[idx]), std::memory_order_release);
-                    done_jobs.fetch_add(1, std::memory_order_release);
                 }
             });
         }
 
-        while (done_jobs.load(std::memory_order_acquire) < funcs.size()) {
-            cpu_pause();
-        }
+        // Start running main immediately as soon as funcs[0] is patched (do not wait for remaining functions)
         JITFunc entry = fn_table[0].load(std::memory_order_acquire);
+        while (!entry) {
+            cpu_pause();
+            entry = fn_table[0].load(std::memory_order_acquire);
+        }
 
         g_compute_start_ns = now_ns();
         entry(stack_base);

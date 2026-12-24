@@ -3,6 +3,280 @@
 
 namespace Geemeth {
 
+inline bool Compiler::analyze_for_parallel(size_t body_pos, const std::string& loop_var, bool explicit_pfor,
+                                           std::vector<std::string>& captures, std::vector<std::string>& reductions,
+                                           size_t& body_end_out) const {
+    body_end_out = find_block_end(body_pos);
+    if (ctx_stack.back().in_pfor_worker) return false;
+
+    std::unordered_map<std::string, bool> is_red;
+    std::unordered_map<std::string, bool> is_read;
+    std::unordered_map<std::string, bool> is_local;
+    std::vector<std::string> ordered_vars;
+
+    int depth = 0;
+    size_t i = body_pos;
+    while (i < body_end_out && toks[i].type == Tok::Newline) ++i;
+    bool has_indent = (i < body_end_out && toks[i].type == Tok::Indent);
+    if (has_indent) ++i;
+
+    for (; i < body_end_out; ++i) {
+        const Token& tk = toks[i];
+        if (tk.type == Tok::Indent) { ++depth; continue; }
+        if (tk.type == Tok::Dedent) { if (depth > 0) --depth; continue; }
+        if (tk.type == Tok::Return || tk.type == Tok::Def || tk.type == Tok::Class) return false;
+        if (!explicit_pfor && (tk.type == Tok::Print || tk.type == Tok::Input)) return false;
+        if ((tk.type == Tok::Break || tk.type == Tok::Continue) && depth == 0) return false;
+
+        if (tk.type == Tok::Ident) {
+            // Skip member name after '.'
+            if (i > 0 && toks[i - 1].type == Tok::Dot) continue;
+
+            // Check calls
+            if (i + 1 < body_end_out && toks[i + 1].type == Tok::LParen) {
+                if (!explicit_pfor) {
+                    if (tk.text != "sqrt" && tk.text != "pow") return false;
+                }
+                continue;
+            }
+            // Check member access / mutation
+            if (i + 1 < body_end_out && toks[i + 1].type == Tok::Dot) {
+                if (!explicit_pfor) return false;
+                // Capture object pointer for explicit pfor
+                if (ctx_stack.back().var_slots.count(tk.text) && !is_read.count(tk.text)) {
+                    is_read[tk.text] = true;
+                    ordered_vars.push_back(tk.text);
+                }
+                continue;
+            }
+            // Check array subscript write
+            if (i + 1 < body_end_out && toks[i + 1].type == Tok::LBracket) {
+                if (!explicit_pfor) {
+                    size_t j = i + 2;
+                    int bd = 1;
+                    while (j < body_end_out && bd > 0) {
+                        if (toks[j].type == Tok::LBracket) ++bd;
+                        else if (toks[j].type == Tok::RBracket) --bd;
+                        ++j;
+                    }
+                    if (j < body_end_out && (toks[j].type == Tok::Assign || toks[j].type == Tok::PlusAssign || toks[j].type == Tok::MinusAssign)) {
+                        // Only safe in auto-pfor if strictly arr[loop_var] = ...
+                        if (!(i + 3 < body_end_out && toks[i + 2].type == Tok::Ident && toks[i + 2].text == loop_var && toks[i + 3].type == Tok::RBracket)) {
+                            return false;
+                        }
+                    }
+                }
+                if (ctx_stack.back().var_slots.count(tk.text) && !is_read.count(tk.text)) {
+                    is_read[tk.text] = true;
+                    ordered_vars.push_back(tk.text);
+                }
+                continue;
+            }
+
+            if (tk.text == loop_var) continue;
+
+            Tok nt = (i + 1 < body_end_out) ? toks[i + 1].type : Tok::Eof;
+            bool outer_exists = ctx_stack.back().var_slots.count(tk.text) > 0;
+            if (outer_exists) {
+                if (!is_read.count(tk.text) && !is_red.count(tk.text)) ordered_vars.push_back(tk.text);
+                if (nt == Tok::PlusAssign || nt == Tok::MinusAssign) {
+                    is_red[tk.text] = true;
+                } else if (nt == Tok::Assign) {
+                    return false; // overwrites pre-existing outer var
+                } else {
+                    is_read[tk.text] = true;
+                }
+            } else {
+                is_local[tk.text] = true;
+            }
+        }
+    }
+
+    for (const auto& v : ordered_vars) {
+        if (is_red[v] && is_read[v]) return false;
+        if (is_red[v]) reductions.push_back(v);
+        else captures.push_back(v);
+    }
+
+    if (captures.size() + reductions.size() > 28) return false;
+
+    // Ensure loop-local variables are not referenced after the loop
+    if (!explicit_pfor && !is_local.empty()) {
+        size_t fn_end = body_end_out;
+        int bd = 0;
+        for (size_t k = body_end_out; k < toks.size(); ++k) {
+            if (toks[k].type == Tok::Eof) { fn_end = k; break; }
+            if (toks[k].type == Tok::Indent) ++bd;
+            else if (toks[k].type == Tok::Dedent) {
+                if (bd == 0) { fn_end = k; break; }
+                --bd;
+            } else if (toks[k].type == Tok::Ident && is_local.count(toks[k].text)) {
+                return false;
+            }
+            fn_end = k + 1;
+        }
+        (void)fn_end;
+    }
+
+    return true;
+}
+
+inline void Compiler::compile_pfor_worker(size_t body_pos, const std::string& loop_var, bool loop_u31,
+                                          Val start_val, Val stop_val,
+                                          const std::vector<std::string>& captures,
+                                          const std::vector<std::string>& reductions) {
+    size_t worker_fid = funcs.size();
+    funcs.emplace_back();
+    uint64_t worker_fn_slot = engine_ptr ? engine_ptr->ensure_fn_slot(worker_fid) : 0;
+
+    // Caller's frame scratch descriptor at [rbx + 192*8]
+    static constexpr uint8_t PFOR_DESC_BASE = 192;
+    auto store_desc_val = [&](uint8_t off, Val v) {
+        uint8_t vh = as_hw(v, 0);
+        emit(OP_STORE_MEM, static_cast<uint64_t>(PFOR_DESC_BASE + off), vh);
+    };
+    store_desc_val(0, start_val);
+    store_desc_val(1, stop_val);
+    emit_load_imm_hw(0, static_cast<int64_t>(worker_fn_slot));
+    emit(OP_STORE_MEM, PFOR_DESC_BASE + 2, 0);
+    store_desc_val(3, Val{0, true, static_cast<int64_t>(captures.size())});
+    store_desc_val(4, Val{0, true, static_cast<int64_t>(reductions.size())});
+
+    uint64_t red_float_mask = 0;
+    for (size_t r = 0; r < reductions.size(); ++r) {
+        auto it = ctx().var_types.find(reductions[r]);
+        if (it != ctx().var_types.end() && it->second == TY_FLOAT) red_float_mask |= (1ULL << r);
+    }
+    emit_load_imm_hw(0, static_cast<int64_t>(red_float_mask));
+    emit(OP_STORE_MEM, PFOR_DESC_BASE + 5, 0);
+
+    for (size_t c = 0; c < captures.size(); ++c) {
+        uint8_t cs = ctx().var_slots[captures[c]];
+        uint8_t ch = as_hw(Val{cs, false, 0}, 0);
+        emit(OP_STORE_MEM, static_cast<uint64_t>(PFOR_DESC_BASE + 6 + c), ch);
+    }
+
+    if (engine_ptr) {
+        uint8_t dreg = alloc_temp();
+        uint8_t dh = dst_hw(dreg, 0);
+        emit(OP_LEA_FRAME, dh, PFOR_DESC_BASE);
+        commit_dst(dreg, dh);
+        uint8_t arg_h = as_hw(Val{dreg, false, 0}, 1);
+        emit(OP_CALL_I64_1, dh, arg_h, reinterpret_cast<uint64_t>(&gsl_bridge_pfor));
+    }
+
+    // Fold worker reduction outputs back into caller's reduction variables
+    for (size_t r = 0; r < reductions.size(); ++r) {
+        uint8_t rslot = ctx().var_slots[reductions[r]];
+        ctx().slot_u31[rslot] = false;
+        uint8_t tmp = alloc_temp();
+        uint8_t th = dst_hw(tmp, 1);
+        emit(OP_LOAD_MEM, th, static_cast<uint64_t>(PFOR_DESC_BASE + 6 + captures.size() + r));
+        commit_dst(tmp, th);
+        uint8_t rh_in = as_hw(Val{tmp, false, 0}, 1);
+        bool is_flt = ((red_float_mask >> r) & 1ULL) != 0;
+        if (is_flt) {
+            uint8_t lh = as_hw(Val{rslot, false, 0}, 2);
+            uint8_t dh = dst_hw(rslot, 0);
+            emit(OP_FADD_RR, dh, lh, rh_in);
+            commit_dst(rslot, dh);
+        } else {
+            uint8_t dh = as_hw(Val{rslot, false, 0}, 0);
+            emit(OP_ADD_RR, dh, rh_in);
+            commit_dst(rslot, dh);
+        }
+    }
+
+    // Build worker FunctionUnit
+    FuncContext wctx;
+    wctx.fn_id = worker_fid;
+    wctx.in_pfor_worker = true;
+    wctx.min_spill_slot = std::max<uint8_t>(7, static_cast<uint8_t>(2 + captures.size() + reductions.size()));
+
+    // Rank hot vars inside the loop body so inner vars get R12..RDI
+    pre_allocate_hot_vars(wctx, body_pos, false);
+
+    if (!wctx.var_slots.count(loop_var)) wctx.var_slots[loop_var] = alloc_slot_from(wctx);
+    uint8_t w_loop = wctx.var_slots[loop_var];
+    uint8_t w_stop = alloc_slot_from(wctx);
+    for (const auto& c : captures)   if (!wctx.var_slots.count(c)) wctx.var_slots[c] = alloc_slot_from(wctx);
+    for (const auto& r : reductions) if (!wctx.var_slots.count(r)) wctx.var_slots[r] = alloc_slot_from(wctx);
+
+    for (const auto& c : captures) {
+        if (ctx().var_types.count(c)) wctx.var_types[c] = ctx().var_types[c];
+        if (ctx().var_cls.count(c))   wctx.var_cls[c]   = ctx().var_cls[c];
+        uint8_t cs = ctx().var_slots[c];
+        wctx.slot_u31[wctx.var_slots[c]] = ctx().slot_u31[cs];
+    }
+    for (const auto& r : reductions) {
+        if (ctx().var_types.count(r)) wctx.var_types[r] = ctx().var_types[r];
+    }
+    wctx.var_types[loop_var] = TY_INT;
+    wctx.slot_u31[w_loop] = loop_u31;
+    wctx.slot_u31[w_stop] = loop_u31;
+
+    size_t saved_cur = cur;
+    ctx_stack.push_back(std::move(wctx));
+
+    auto load_wctx_input = [&](uint8_t dst_slot, uint64_t off) {
+        if (is_hw_slot(dst_slot)) {
+            emit(OP_LOAD_MEM, slot_to_hw(dst_slot), off);
+        } else {
+            emit(OP_LOAD_MEM, 0, off);
+            emit(OP_STORE_MEM, dst_slot, 0);
+        }
+    };
+    load_wctx_input(w_loop, 0);
+    load_wctx_input(w_stop, 1);
+    for (size_t c = 0; c < captures.size(); ++c) {
+        load_wctx_input(ctx().var_slots[captures[c]], static_cast<uint64_t>(2 + c));
+    }
+    for (size_t r = 0; r < reductions.size(); ++r) {
+        store_val_to_slot(ctx().var_slots[reductions[r]], Val{0, true, 0});
+    }
+
+    uint8_t lh_g = as_hw(Val{w_loop, false, 0}, 0);
+    uint8_t sh_g = as_hw(Val{w_stop, false, 0}, 1);
+    uint32_t entry_guard = emit(OP_CMP_JGE, lh_g, sh_g, 0);
+
+    uint32_t loop_body = static_cast<uint32_t>(lines().size());
+    size_t break_mark = ctx().break_stack.size();
+    size_t cont_mark  = ctx().continue_stack.size();
+
+    cur = body_pos;
+    compile_block();
+
+    uint32_t cont_target = static_cast<uint32_t>(lines().size());
+    while (ctx().continue_stack.size() > cont_mark) {
+        patch_jump_target(ctx().continue_stack.back(), cont_target);
+        ctx().continue_stack.pop_back();
+    }
+
+    if (is_hw_slot(w_loop)) emit(OP_ADD_RI8, slot_to_hw(w_loop), 1);
+    else emit(OP_ADD_MEM_I8, w_loop, 1);
+
+    uint8_t lh_b = as_hw(Val{w_loop, false, 0}, 0);
+    uint8_t sh_b = as_hw(Val{w_stop, false, 0}, 1);
+    emit(OP_CMP_JL, lh_b, sh_b, loop_body);
+
+    uint32_t exit_line = static_cast<uint32_t>(lines().size());
+    patch_jump_target(entry_guard, exit_line);
+    while (ctx().break_stack.size() > break_mark) {
+        patch_jump_target(ctx().break_stack.back(), exit_line);
+        ctx().break_stack.pop_back();
+    }
+
+    for (size_t r = 0; r < reductions.size(); ++r) {
+        uint8_t rh = as_hw(Val{ctx().var_slots[reductions[r]], false, 0}, 0);
+        emit(OP_STORE_MEM, static_cast<uint64_t>(2 + captures.size() + r), rh);
+    }
+    emit(OP_RET_VOID);
+
+    size_t after_body = cur;
+    ctx_stack.pop_back();
+    cur = (after_body > saved_cur) ? after_body : saved_cur;
+}
+
 inline void Compiler::statement() {
     reset_temps();
     skip_newlines();
@@ -28,6 +302,8 @@ inline void Compiler::statement() {
         size_t cond_tok_pos = cur;
         uint32_t entry_guard = compile_cond_jump(false, 0);
         match(Tok::Colon);
+
+        invalidate_u31_in_block(cur);
 
         uint32_t loop_body = static_cast<uint32_t>(lines().size());
         size_t break_mark = ctx().break_stack.size();
@@ -56,7 +332,8 @@ inline void Compiler::statement() {
         return;
     }
 
-    if (match(Tok::For)) {
+    if (t == Tok::For || t == Tok::PFor) {
+        bool explicit_pfor = (advance().type == Tok::PFor);
         std::string var_name = advance().text;
         uint8_t r_var = get_var(var_name);
         match(Tok::In);
@@ -64,16 +341,32 @@ inline void Compiler::statement() {
         if (match(Tok::Range)) {
             match(Tok::LParen);
             Val e1 = expr();
+            Val start_val{0, true, 0, -1, TY_INT, true};
             Val stop_val;
             if (match(Tok::Comma)) {
-                store_val_to_slot(r_var, e1);
+                start_val = e1;
                 stop_val = expr();
             } else {
-                store_val_to_slot(r_var, Val{0, true, 0});
                 stop_val = e1;
             }
             match(Tok::RParen); match(Tok::Colon);
             ctx().var_types[var_name] = TY_INT;
+
+            bool loop_u31 = start_val.u31 && stop_val.u31;
+            bool triv_small = (start_val.is_const && stop_val.is_const && (stop_val.imm - start_val.imm) < 4096);
+
+            if (explicit_pfor || !triv_small) {
+                std::vector<std::string> captures, reductions;
+                size_t body_end = 0;
+                if (analyze_for_parallel(cur, var_name, explicit_pfor, captures, reductions, body_end)) {
+                    compile_pfor_worker(cur, var_name, loop_u31, start_val, stop_val, captures, reductions);
+                    return;
+                }
+            }
+
+            store_val_to_slot(r_var, start_val);
+            invalidate_u31_in_block(cur, var_name);
+            ctx().slot_u31[r_var] = loop_u31;
 
             bool const_stop = (stop_val.is_const && stop_val.imm >= INT32_MIN && stop_val.imm <= INT32_MAX);
             uint8_t stop_slot = 0;
@@ -82,7 +375,7 @@ inline void Compiler::statement() {
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
                 entry_guard = emit(OP_CMP_RI_JGE, vh, static_cast<uint32_t>(static_cast<int32_t>(stop_val.imm)), 0);
             } else {
-                stop_slot = ctx().next_var_slot++;
+                stop_slot = alloc_hidden_slot();
                 store_val_to_slot(stop_slot, stop_val);
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
                 uint8_t sh = as_hw(Val{stop_slot, false, 0}, 1);
@@ -110,6 +403,7 @@ inline void Compiler::statement() {
                 uint8_t vh = as_hw(Val{r_var, false, 0}, 0);
                 uint8_t sh = as_hw(Val{stop_slot, false, 0}, 1);
                 emit(OP_CMP_JL, vh, sh, loop_body);
+                free_hidden_slot(stop_slot);
             }
 
             uint32_t exit_line = static_cast<uint32_t>(lines().size());
@@ -126,9 +420,9 @@ inline void Compiler::statement() {
         Val list_v = expr();
         match(Tok::Colon);
 
-        uint8_t arr_slot = ctx().next_var_slot++;
-        uint8_t idx_slot = ctx().next_var_slot++;
-        uint8_t len_slot = ctx().next_var_slot++;
+        uint8_t arr_slot = alloc_hidden_slot();
+        uint8_t idx_slot = alloc_hidden_slot();
+        uint8_t len_slot = alloc_hidden_slot();
 
         store_val_to_slot(arr_slot, list_v);
         store_val_to_slot(idx_slot, Val{0, true, 0});
@@ -148,6 +442,9 @@ inline void Compiler::statement() {
         uint8_t vh_get = dst_hw(r_var, 0);
         emit(OP_ARR_GET, vh_get, ah_get, ih_get);
         commit_dst(r_var, vh_get);
+
+        invalidate_u31_in_block(cur, var_name);
+        ctx().slot_u31[r_var] = false;
 
         size_t break_mark = ctx().break_stack.size();
         size_t cont_mark  = ctx().continue_stack.size();
@@ -173,6 +470,10 @@ inline void Compiler::statement() {
             patch_jump_target(ctx().break_stack.back(), exit_line);
             ctx().break_stack.pop_back();
         }
+
+        free_hidden_slot(len_slot);
+        free_hidden_slot(idx_slot);
+        free_hidden_slot(arr_slot);
         return;
     }
 
@@ -321,15 +622,10 @@ inline void Compiler::statement() {
                         uint8_t ih = as_hw(idx, 1);
                         uint8_t vh = as_hw(bv, 2);
                         emit(OP_ARR_SET, bh, ih, vh);
-                    } else {
-                        uint8_t list_ptr = alloc_temp();
-                        uint8_t lh = dst_hw(list_ptr, 0);
-                        emit(OP_LOAD_PTR_OFF, lh, ph, fld.slot_off);
-                        commit_dst(list_ptr, lh);
-                        uint8_t ah = as_hw(Val{list_ptr, false, 0}, 0);
+                    } else { // FLD_WORD: fused obj.field[idx] = val
                         uint8_t ih = as_hw(idx, 1);
                         uint8_t vh = as_hw(bv, 2);
-                        emit(OP_ARR_SET, ah, ih, vh);
+                        emit(OP_PTR_ARR_SET, ph, fld.slot_off, ih, vh);
                     }
                 }
                 return;
@@ -368,6 +664,7 @@ inline void Compiler::statement() {
             Val v = expr(dst);
             if (v.cls_idx >= 0) ctx().var_cls[name] = v.cls_idx;
             ctx().var_types[name] = v.type;
+            ctx().slot_u31[dst] = v.u31;
             store_val_to_slot(dst, v);
             return;
         }
@@ -378,6 +675,7 @@ inline void Compiler::statement() {
             advance();
             uint8_t dst = get_var(name);
             ValType dty = ctx().var_types.count(name) ? ctx().var_types[name] : TY_INT;
+            ctx().slot_u31[dst] = false;
             Val rhs = expr();
 
             if (dty == TY_STR8 && rhs.type == TY_STR8 && !is_sub) {
@@ -452,6 +750,7 @@ inline void Compiler::patch_jump_target(uint32_t line_idx, uint32_t target_line)
     else if (op == OP_TEST_JZ || op == OP_TEST_JNZ ||
              op == OP_FTEST_JZ || op == OP_FTEST_JNZ) lines()[line_idx].operands[1] = target_line;
     else if (op == OP_MOD_Z_JMP || op == OP_MOD_NZ_JMP) lines()[line_idx].operands[4] = target_line;
+    else if (op == OP_MOD_Z_JMP_FAST || op == OP_MOD_NZ_JMP_FAST) lines()[line_idx].operands[3] = target_line;
     else lines()[line_idx].operands[2] = target_line;
 }
 
@@ -486,22 +785,33 @@ inline uint32_t Compiler::compile_cond_jump(bool jump_if_true, uint32_t target_l
                 bool test_nz = (op == Tok::Eq) ? !jump_if_true : jump_if_true;
                 if (!lhs.is_const && is_hw_slot(lhs.slot) && !lines().empty()) {
                     auto& prev = lines().back();
-                    if (prev.opcodes[0] == OP_MOD_CONST_U32 && prev.operands[0] == slot_to_hw(lhs.slot)) {
+                    if ((prev.opcodes[0] == OP_MOD_CONST_U32 || prev.opcodes[0] == OP_MOD_CONST_U32_FAST) &&
+                        prev.operands[0] == slot_to_hw(lhs.slot)) {
+                        bool is_fast = (prev.opcodes[0] == OP_MOD_CONST_U32_FAST);
                         uint64_t r_a = prev.operands[1];
                         uint32_t C = static_cast<uint32_t>(prev.operands[2]);
                         if ((C & 1u) == 1u && C >= 3u) {
                             uint32_t inv = C;
                             for (int k = 0; k < 4; ++k) inv *= 2u - C * inv;
                             uint32_t max_q = 0xFFFFFFFFu / C;
-                            prev.opcodes[0] = test_nz ? OP_MOD_NZ_JMP : OP_MOD_Z_JMP;
-                            prev.operands[0] = r_a;
-                            prev.operands[1] = C;
-                            prev.operands[2] = inv;
-                            prev.operands[3] = max_q;
-                            prev.operands[4] = target_line;
+                            if (is_fast) {
+                                prev.opcodes[0] = test_nz ? OP_MOD_NZ_JMP_FAST : OP_MOD_Z_JMP_FAST;
+                                prev.operands[0] = r_a;
+                                prev.operands[1] = inv;
+                                prev.operands[2] = max_q;
+                                prev.operands[3] = target_line;
+                            } else {
+                                prev.opcodes[0] = test_nz ? OP_MOD_NZ_JMP : OP_MOD_Z_JMP;
+                                prev.operands[0] = r_a;
+                                prev.operands[1] = C;
+                                prev.operands[2] = inv;
+                                prev.operands[3] = max_q;
+                                prev.operands[4] = target_line;
+                            }
                             return static_cast<uint32_t>(lines().size() - 1);
                         }
-                    } else if (prev.opcodes[0] == OP_MOD_POW2_U32 && prev.operands[0] == slot_to_hw(lhs.slot)) {
+                    } else if ((prev.opcodes[0] == OP_MOD_POW2_U32 || prev.opcodes[0] == OP_MOD_POW2_U32_FAST) &&
+                               prev.operands[0] == slot_to_hw(lhs.slot)) {
                         uint64_t r_a = prev.operands[1];
                         uint64_t mask = prev.operands[2];
                         prev.opcodes[0] = test_nz ? OP_TEST_MASK_JNZ : OP_TEST_MASK_JZ;
@@ -565,7 +875,7 @@ inline uint32_t Compiler::compile_cond_jump(bool jump_if_true, uint32_t target_l
         }
         if (is_hw_slot(tmp) && dh != slot_to_hw(tmp)) emit(OP_MOV_RR, slot_to_hw(tmp), dh);
         else commit_dst(tmp, dh);
-        lhs = Val{tmp, false, 0, -1, TY_INT};
+        lhs = Val{tmp, false, 0, -1, TY_INT, true};
     }
 
     while (peek().type == Tok::And || peek().type == Tok::Or) {
@@ -579,7 +889,7 @@ inline uint32_t Compiler::compile_cond_jump(bool jump_if_true, uint32_t target_l
         Val rhs = comparison();
         store_val_to_slot(tmp, rhs);
         patch_jump_target(short_jmp, static_cast<uint32_t>(lines().size()));
-        lhs = Val{tmp, false, 0, -1, rhs.type};
+        lhs = Val{tmp, false, 0, -1, rhs.type, rhs.u31};
     }
 
     uint8_t ch = as_hw(lhs, 0);

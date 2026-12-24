@@ -24,10 +24,7 @@ int main(int argc, char** argv) {
     Lexer lexer(ss.str());
     auto tokens = lexer.tokenize();
 
-    size_t fn_count = 1;
-    for (const auto& tk : tokens) if (tk.type == Tok::Def) ++fn_count;
-
-    ExecutionEngine engine(fn_count);
+    ExecutionEngine engine;
     Compiler compiler(std::move(tokens));
     compiler.compile(engine);
 

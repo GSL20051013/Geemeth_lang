@@ -51,6 +51,24 @@ class Compiler {
         return static_cast<int64_t>(d);
     }
 
+    static uint8_t alloc_slot_from(FuncContext& fctx) {
+        if (!fctx.free_var_slots.empty()) {
+            uint8_t s = fctx.free_var_slots.back();
+            fctx.free_var_slots.pop_back();
+            return s;
+        }
+        if (fctx.next_var_slot == 7 && fctx.min_spill_slot > 7) {
+            fctx.next_var_slot = fctx.min_spill_slot;
+        }
+        return fctx.next_var_slot++;
+    }
+
+    uint8_t alloc_hidden_slot() { return alloc_slot_from(ctx()); }
+    void free_hidden_slot(uint8_t s) {
+        ctx().slot_u31[s] = false;
+        ctx().free_var_slots.push_back(s);
+    }
+
     int find_class(const std::string& n) const noexcept {
         for (int i = 0; i < static_cast<int>(classes.size()); ++i) if (classes[i].name == n) return i;
         return -1;
@@ -60,7 +78,7 @@ class Compiler {
         auto& m = ctx().var_slots;
         auto it = m.find(name);
         if (it != m.end()) return it->second;
-        uint8_t s = ctx().next_var_slot++;
+        uint8_t s = alloc_slot_from(ctx());
         m[name] = s;
         return s;
     }
@@ -143,14 +161,14 @@ class Compiler {
         if (v.type == TY_FLOAT) return v;
         if (v.is_const) {
             double d = static_cast<double>(v.imm);
-            return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT};
+            return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT, false};
         }
         uint8_t dst = alloc_temp();
         uint8_t vh = as_hw(v, 1);
         uint8_t dh = dst_hw(dst, 0);
         emit(OP_I2F_R, dh, vh);
         commit_dst(dst, dh);
-        return Val{dst, false, 0, -1, TY_FLOAT};
+        return Val{dst, false, 0, -1, TY_FLOAT, false};
     }
 
     Val apply_bias_sub(Val v, int64_t bias) {
@@ -179,7 +197,7 @@ class Compiler {
         return Val{dst, false, 0, -1, ty};
     }
 
-    void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope) {
+    void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope, bool single_block_only = false) {
         std::unordered_map<std::string, uint64_t> scores;
         std::vector<bool> indent_is_loop;
         int loop_depth = 0;
@@ -200,7 +218,7 @@ class Compiler {
                 --i;
                 continue;
             }
-            if (tk.type == Tok::While || tk.type == Tok::For) pending_loop = true;
+            if (tk.type == Tok::While || tk.type == Tok::For || tk.type == Tok::PFor) pending_loop = true;
             if (tk.type == Tok::Indent) {
                 ++block_depth;
                 indent_is_loop.push_back(pending_loop);
@@ -214,6 +232,8 @@ class Compiler {
                     indent_is_loop.pop_back();
                 }
                 if (block_depth == 0 && !is_main_scope) break;
+            } else if (single_block_only && block_depth == 0 && tk.type == Tok::Newline) {
+                break;
             } else if (tk.type == Tok::Ident) {
                 if (i + 1 < toks.size() && toks[i + 1].type == Tok::LParen) continue;
                 if (i > 0 && toks[i - 1].type == Tok::Dot) continue;
@@ -231,7 +251,37 @@ class Compiler {
             return a.first > b.first;
         });
         for (const auto& [sc, name] : ranked) {
-            fctx.var_slots[name] = fctx.next_var_slot++;
+            fctx.var_slots[name] = alloc_slot_from(fctx);
+        }
+    }
+
+    size_t find_block_end(size_t start_idx) const noexcept {
+        size_t i = start_idx;
+        while (i < toks.size() && toks[i].type == Tok::Newline) ++i;
+        if (i < toks.size() && toks[i].type == Tok::Indent) {
+            int d = 1;
+            ++i;
+            while (i < toks.size() && d > 0) {
+                if (toks[i].type == Tok::Indent) ++d;
+                else if (toks[i].type == Tok::Dedent) --d;
+                ++i;
+            }
+            return i;
+        }
+        while (i < toks.size() && toks[i].type != Tok::Newline && toks[i].type != Tok::Dedent && toks[i].type != Tok::Eof) ++i;
+        return i;
+    }
+
+    void invalidate_u31_in_block(size_t start_idx, const std::string& exclude_var = "") {
+        size_t end_idx = find_block_end(start_idx);
+        for (size_t i = start_idx; i + 1 < end_idx; ++i) {
+            if (toks[i].type == Tok::Ident && toks[i].text != exclude_var) {
+                Tok nt = toks[i + 1].type;
+                if (nt == Tok::Assign || nt == Tok::PlusAssign || nt == Tok::MinusAssign) {
+                    auto it = ctx().var_slots.find(toks[i].text);
+                    if (it != ctx().var_slots.end()) ctx().slot_u31[it->second] = false;
+                }
+            }
         }
     }
 
@@ -249,7 +299,7 @@ class Compiler {
             uint8_t dummy_len = 0;
             parse_struct_spec(elem_bits, bias, dummy_len);
             match(Tok::Comma);
-            advance(); // 'len'
+            advance();
             match(Tok::Colon);
             arr_len = static_cast<uint8_t>(advance().val);
             match(Tok::RBracket);
@@ -372,6 +422,7 @@ class Compiler {
         std::string fname = advance().text;
         size_t fid = funcs.size();
         funcs.emplace_back();
+        if (engine_ptr) engine_ptr->ensure_fn_slot(fid);
 
         FuncContext fctx;
         fctx.fn_id = fid;
@@ -400,7 +451,7 @@ class Compiler {
                     }
                 }
             }
-            uint8_t s = fctx.next_var_slot++;
+            uint8_t s = alloc_slot_from(fctx);
             fctx.var_slots[pname] = s;
             fctx.var_types[pname] = pty;
             if (pcls >= 0) fctx.var_cls[pname] = pcls;
@@ -460,6 +511,13 @@ class Compiler {
     }
 
     // Implemented in frontend_stmt.hpp
+    bool analyze_for_parallel(size_t body_pos, const std::string& loop_var, bool explicit_pfor,
+                              std::vector<std::string>& captures, std::vector<std::string>& reductions,
+                              size_t& body_end_out) const;
+    void compile_pfor_worker(size_t body_pos, const std::string& loop_var, bool loop_u31,
+                             Val start_val, Val stop_val,
+                             const std::vector<std::string>& captures,
+                             const std::vector<std::string>& reductions);
     void statement();
     void parse_list_literal_consts(std::vector<int64_t>& out);
     void patch_jump_target(uint32_t line_idx, uint32_t target_line);
@@ -489,6 +547,7 @@ public:
 
     void compile(ExecutionEngine& engine) {
         engine_ptr = &engine;
+        engine_ptr->ensure_fn_slot(0);
         pre_allocate_hot_vars(ctx_stack[0], 0, true);
         skip_newlines();
         while (peek().type != Tok::Eof) {
