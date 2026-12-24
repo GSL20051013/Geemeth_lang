@@ -88,22 +88,40 @@ static const uint8_t S_ARR_SET[] = {
     0x48, 0x89, 0x0C, 0xD0
 };
 
-// Fused obj.field[idx] for FLD_WORD heap list pointer at [r_obj + slot_off*8]
+static const uint8_t S_ARR_GET_CHK[] = {
+    0x48, 0x89, 0xC0,                         // 0:  mov rax, r_ptr
+    0x48, 0x89, 0xC2,                         // 3:  mov rdx, r_idx
+    0x48, 0x3B, 0x50, 0xF8,                   // 6:  cmp rdx, [rax - 8]
+    0x0F, 0x83, 0,0,0,0,                      // 10: jae cold_oob_get
+    0x48, 0x8B, 0x04, 0xD0,                   // 16: mov rax, [rax + rdx*8]
+    0x48, 0x89, 0xC0                          // 20: mov r_dst, rax
+};
+
+static const uint8_t S_ARR_SET_CHK[] = {
+    0x40, 0x50,                               // 0:  push r_src
+    0x48, 0x89, 0xC0,                         // 2:  mov rax, r_ptr
+    0x48, 0x89, 0xC2,                         // 5:  mov rdx, r_idx
+    0x48, 0x3B, 0x50, 0xF8,                   // 8:  cmp rdx, [rax - 8]
+    0x0F, 0x83, 0,0,0,0,                      // 12: jae cold_oob_set
+    0x59,                                     // 18: pop rcx
+    0x48, 0x89, 0x0C, 0xD0                    // 19: mov [rax + rdx*8], rcx
+};
+
 static const uint8_t S_PTR_ARR_GET[] = {
-    0x48, 0x89, 0xC2,                         // 0:  mov rdx, r_obj
-    0x48, 0x8B, 0x82, 0,0,0,0,                // 3:  mov rax, [rdx + slot_off*8]
-    0x48, 0x89, 0xC2,                         // 10: mov rdx, r_idx
-    0x48, 0x8B, 0x04, 0xD0,                   // 13: mov rax, [rax + rdx*8]
-    0x48, 0x89, 0xC0                          // 17: mov r_dst, rax
+    0x48, 0x89, 0xC2,
+    0x48, 0x8B, 0x82, 0,0,0,0,
+    0x48, 0x89, 0xC2,
+    0x48, 0x8B, 0x04, 0xD0,
+    0x48, 0x89, 0xC0
 };
 
 static const uint8_t S_PTR_ARR_SET[] = {
-    0x40, 0x50,                               // 0:  push r_src
-    0x48, 0x89, 0xC2,                         // 2:  mov rdx, r_obj
-    0x48, 0x8B, 0x82, 0,0,0,0,                // 5:  mov rax, [rdx + slot_off*8]
-    0x48, 0x89, 0xC2,                         // 12: mov rdx, r_idx
-    0x59,                                     // 15: pop rcx
-    0x48, 0x89, 0x0C, 0xD0                    // 16: mov [rax + rdx*8], rcx
+    0x40, 0x50,
+    0x48, 0x89, 0xC2,
+    0x48, 0x8B, 0x82, 0,0,0,0,
+    0x48, 0x89, 0xC2,
+    0x59,
+    0x48, 0x89, 0x0C, 0xD0
 };
 
 static const uint8_t S_LEN_ARR[] = {

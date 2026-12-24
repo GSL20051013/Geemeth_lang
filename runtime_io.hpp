@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -7,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -43,9 +46,19 @@ public:
     inline void put_char(char c) noexcept { ensure(1); buf[pos++] = c; }
     inline void put_nl() noexcept { ensure(1); buf[pos++] = '\n'; }
 
+    inline void write_bytes(const char* p, size_t n) noexcept {
+        while (n > 0) {
+            size_t chunk = std::min(n, BUF_SIZE - pos);
+            if (chunk == 0) { flush(); chunk = std::min(n, BUF_SIZE); }
+            std::memcpy(buf + pos, p, chunk);
+            pos += chunk;
+            p += chunk;
+            n -= chunk;
+        }
+    }
     inline void write_str(const char* s) noexcept {
         if (!s) return;
-        while (*s) put_char(*s++);
+        write_bytes(s, std::strlen(s));
     }
     inline void write_str8(uint64_t d) noexcept {
         uint64_t z = (d - 0x0101010101010101ULL) & ~d & 0x8080808080808080ULL;
@@ -72,6 +85,14 @@ public:
 };
 
 inline FastWriter& writer() noexcept { static FastWriter instance; return instance; }
+inline std::mutex& warn_mutex() noexcept { static std::mutex m; return m; }
+
+inline void emit_warning(const char* msg) noexcept {
+    std::lock_guard<std::mutex> lk(warn_mutex());
+    writer().flush();
+    std::fprintf(stderr, "%s\n", msg);
+    std::fflush(stderr);
+}
 
 class FastReader {
     static constexpr size_t BUF_SIZE = 1 << 16;
@@ -122,6 +143,16 @@ public:
         tmp[i] = '\0';
         return std::strtod(tmp, nullptr);
     }
+
+    inline std::string read_line() noexcept {
+        std::string out;
+        int c = next_char();
+        while (c != -1 && c != '\n') {
+            if (c != '\r') out.push_back(static_cast<char>(c));
+            c = next_char();
+        }
+        return out;
+    }
 };
 
 inline FastReader& reader() noexcept { static FastReader instance; return instance; }
@@ -150,10 +181,182 @@ struct ListAllocator {
     std::vector<int64_t*> chunks;
     ~ListAllocator() { for (int64_t* p : chunks) delete[] p; }
 };
-inline ListAllocator& list_alloc() noexcept {
-    thread_local ListAllocator inst;
-    return inst;
+inline ListAllocator& list_alloc() noexcept { thread_local ListAllocator inst; return inst; }
+
+struct StrAllocator {
+    std::vector<uint64_t*> chunks;
+    ~StrAllocator() { for (uint64_t* p : chunks) delete[] p; }
+};
+inline StrAllocator& str_alloc() noexcept { thread_local StrAllocator inst; return inst; }
+
+// str = header [byte_len] + array of 8-byte shortstring uint64_t chunks
+inline int64_t alloc_str_bytes(const char* src, int64_t len) noexcept {
+    if (len < 0) len = 0;
+    size_t n_chunks = static_cast<size_t>((len + 7) >> 3);
+    if (n_chunks == 0) n_chunks = 1;
+    uint64_t* raw = new uint64_t[n_chunks + 1]();
+    raw[0] = static_cast<uint64_t>(len);
+    if (len > 0 && src) std::memcpy(raw + 1, src, static_cast<size_t>(len));
+    str_alloc().chunks.push_back(raw);
+    return reinterpret_cast<int64_t>(raw + 1);
 }
+
+inline uint64_t str_chunk_hash(int64_t ptr) noexcept {
+    if (!ptr) return 0;
+    const uint64_t* p = reinterpret_cast<const uint64_t*>(ptr);
+    int64_t blen = static_cast<int64_t>(p[-1]);
+    size_t n = static_cast<size_t>((blen + 7) >> 3);
+    uint64_t h = static_cast<uint64_t>(blen) * 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t x = p[i];
+        x ^= x >> 32; x *= 0x9e3779b97f4a7c15ULL; x ^= x >> 27;
+        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h;
+}
+
+inline bool str_chunk_eq(int64_t a, int64_t b) noexcept {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    const uint64_t* pa = reinterpret_cast<const uint64_t*>(a);
+    const uint64_t* pb = reinterpret_cast<const uint64_t*>(b);
+    if (pa[-1] != pb[-1]) return false;
+    size_t n = static_cast<size_t>((pa[-1] + 7) >> 3);
+    for (size_t i = 0; i < n; ++i) if (pa[i] != pb[i]) return false;
+    return true;
+}
+
+class FlatMap {
+    struct Slot { uint64_t key; uint64_t val; };
+    static inline uint64_t hash64(uint64_t x) noexcept {
+        x ^= x >> 32;
+        x *= 0x9e3779b97f4a7c15ULL;
+        x ^= x >> 27;
+        return x;
+    }
+    static constexpr uint32_t INIT_BITS = 4;
+    uint32_t bits = INIT_BITS;
+    size_t cap = 1ULL << INIT_BITS, grow_at = (1ULL << INIT_BITS) * 3 / 4, count = 0;
+    Slot* table = nullptr;
+    bool has_zero = false;
+    uint64_t zero_val = 0;
+
+    inline uint64_t key_hash(uint64_t k) const noexcept {
+        return str_keys ? str_chunk_hash(static_cast<int64_t>(k)) : hash64(k);
+    }
+    inline bool key_eq(uint64_t a, uint64_t b) const noexcept {
+        return str_keys ? str_chunk_eq(static_cast<int64_t>(a), static_cast<int64_t>(b)) : (a == b);
+    }
+
+    void rehash(uint32_t new_bits) {
+        size_t new_cap = 1ULL << new_bits;
+        Slot* new_table = static_cast<Slot*>(std::calloc(new_cap, sizeof(Slot)));
+        if (!new_table) std::abort();
+        size_t new_mask = new_cap - 1;
+        for (size_t idx = 0; idx < cap; ++idx) {
+            uint64_t k = table[idx].key;
+            if (k != 0) {
+                size_t pos = static_cast<size_t>(key_hash(k) & new_mask);
+                while (new_table[pos].key != 0) pos = (pos + 1) & new_mask;
+                new_table[pos] = table[idx];
+            }
+        }
+        std::free(table);
+        table = new_table;
+        bits = new_bits;
+        cap = new_cap;
+        grow_at = (new_cap * 3) >> 2;
+    }
+
+public:
+    bool str_keys = false;
+
+    explicit FlatMap(bool is_str_keys = false)
+        : table(static_cast<Slot*>(std::calloc(cap, sizeof(Slot)))), str_keys(is_str_keys) {
+        if (!table) std::abort();
+    }
+    ~FlatMap() { std::free(table); }
+    FlatMap(const FlatMap&) = delete;
+    FlatMap& operator=(const FlatMap&) = delete;
+
+    inline int64_t size() const noexcept {
+        return static_cast<int64_t>(count) + (has_zero ? 1 : 0);
+    }
+
+    inline void set(uint64_t k, uint64_t v) {
+        if (k == 0) [[unlikely]] { has_zero = true; zero_val = v; return; }
+        if (count >= grow_at) [[unlikely]] rehash(bits + 1);
+        size_t mask = cap - 1, pos = static_cast<size_t>(key_hash(k) & mask);
+        while (table[pos].key != 0) {
+            if (key_eq(table[pos].key, k)) { table[pos].val = v; return; }
+            pos = (pos + 1) & mask;
+        }
+        table[pos] = {k, v};
+        ++count;
+    }
+
+    inline bool try_get(uint64_t k, uint64_t& out) const noexcept {
+        if (k == 0) [[unlikely]] { if (!has_zero) return false; out = zero_val; return true; }
+        size_t mask = cap - 1, pos = static_cast<size_t>(key_hash(k) & mask);
+        while (true) {
+            uint64_t tk = table[pos].key;
+            if (tk == 0) return false;
+            if (key_eq(tk, k)) { out = table[pos].val; return true; }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    inline bool erase(uint64_t k, uint64_t& out) noexcept {
+        if (k == 0) [[unlikely]] {
+            if (!has_zero) return false;
+            out = zero_val;
+            has_zero = false;
+            zero_val = 0;
+            return true;
+        }
+        size_t mask = cap - 1, pos = static_cast<size_t>(key_hash(k) & mask);
+        while (true) {
+            uint64_t tk = table[pos].key;
+            if (tk == 0) return false;
+            if (key_eq(tk, k)) break;
+            pos = (pos + 1) & mask;
+        }
+        out = table[pos].val;
+        --count;
+        // Backward-shift deletion (no tombstones)
+        size_t hole = pos;
+        size_t cur = (hole + 1) & mask;
+        while (table[cur].key != 0) {
+            size_t home = static_cast<size_t>(key_hash(table[cur].key) & mask);
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                table[hole] = table[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        table[hole] = {0, 0};
+        return true;
+    }
+
+    int64_t to_key_list() const noexcept {
+        int64_t n = size();
+        int64_t* raw = new int64_t[static_cast<size_t>(n) + 1];
+        raw[0] = n;
+        int64_t wi = 1;
+        if (has_zero) raw[wi++] = 0;
+        for (size_t i = 0; i < cap; ++i) {
+            if (table[i].key != 0) raw[wi++] = static_cast<int64_t>(table[i].key);
+        }
+        list_alloc().chunks.push_back(raw);
+        return reinterpret_cast<int64_t>(raw + 1);
+    }
+};
+
+struct DictAllocator {
+    std::vector<FlatMap*> maps;
+    ~DictAllocator() { for (FlatMap* m : maps) delete m; }
+};
+inline DictAllocator& dict_alloc() noexcept { thread_local DictAllocator inst; return inst; }
 
 extern "C" {
     inline int64_t gsl_bridge_input() noexcept {
@@ -166,10 +369,21 @@ extern "C" {
         g_compute_start_ns = now_ns();
         return std::bit_cast<int64_t>(v);
     }
+    inline int64_t gsl_bridge_input_str() noexcept {
+        std::string line = reader().read_line();
+        g_compute_start_ns = now_ns();
+        return alloc_str_bytes(line.data(), static_cast<int64_t>(line.size()));
+    }
     inline void gsl_bridge_print_i64(int64_t v) noexcept { writer().write_i64(v); }
     inline void gsl_bridge_print_f64(int64_t bits) noexcept { writer().write_f64(std::bit_cast<double>(bits)); }
     inline void gsl_bridge_print_str(const char* s) noexcept { writer().write_str(s); }
     inline void gsl_bridge_print_str8(uint64_t d) noexcept { writer().write_str8(d); }
+    inline void gsl_bridge_print_str_arr(int64_t ptr) noexcept {
+        if (!ptr) return;
+        const uint64_t* p = reinterpret_cast<const uint64_t*>(ptr);
+        int64_t blen = static_cast<int64_t>(p[-1]);
+        writer().write_bytes(reinterpret_cast<const char*>(p), static_cast<size_t>(blen));
+    }
     inline void gsl_bridge_print_sp() noexcept { writer().put_char(' '); }
     inline void gsl_bridge_print_nl() noexcept { writer().put_nl(); writer().flush(); }
 
@@ -183,10 +397,167 @@ extern "C" {
         uint64_t mask = (1ULL << (la * 8)) - 1ULL;
         return (a & mask) | (b << (la * 8));
     }
+    inline int64_t gsl_bridge_str8_to_str(uint64_t d) noexcept {
+        int64_t len = gsl_bridge_len_str8(d);
+        return alloc_str_bytes(reinterpret_cast<const char*>(&d), len);
+    }
+    inline int64_t gsl_bridge_str_cat(int64_t a_ptr, int64_t b_ptr) noexcept {
+        int64_t la = a_ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(a_ptr)[-1]) : 0;
+        int64_t lb = b_ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(b_ptr)[-1]) : 0;
+        int64_t total = la + lb;
+        size_t n_chunks = static_cast<size_t>((total + 7) >> 3);
+        if (n_chunks == 0) n_chunks = 1;
+        uint64_t* raw = new uint64_t[n_chunks + 1]();
+        raw[0] = static_cast<uint64_t>(total);
+        char* dst = reinterpret_cast<char*>(raw + 1);
+        if (la > 0) std::memcpy(dst, reinterpret_cast<const char*>(a_ptr), static_cast<size_t>(la));
+        if (lb > 0) std::memcpy(dst + la, reinterpret_cast<const char*>(b_ptr), static_cast<size_t>(lb));
+        str_alloc().chunks.push_back(raw);
+        return reinterpret_cast<int64_t>(raw + 1);
+    }
+    inline int64_t gsl_bridge_str_eq(int64_t a_ptr, int64_t b_ptr) noexcept {
+        return str_chunk_eq(a_ptr, b_ptr) ? 1 : 0;
+    }
+    inline int64_t gsl_bridge_str_eq_str8(int64_t a_ptr, uint64_t d) noexcept {
+        int64_t la = a_ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(a_ptr)[-1]) : 0;
+        int64_t lb = gsl_bridge_len_str8(d);
+        if (la != lb) return 0;
+        if (la == 0) return 1;
+        return (*reinterpret_cast<const uint64_t*>(a_ptr) == d) ? 1 : 0;
+    }
+    inline int64_t gsl_bridge_str_in(int64_t sub_ptr, int64_t hay_ptr) noexcept {
+        int64_t ls = sub_ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(sub_ptr)[-1]) : 0;
+        int64_t lh = hay_ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(hay_ptr)[-1]) : 0;
+        if (ls == 0) return 1;
+        if (ls > lh) return 0;
+        std::string_view sv(reinterpret_cast<const char*>(hay_ptr), static_cast<size_t>(lh));
+        std::string_view nd(reinterpret_cast<const char*>(sub_ptr), static_cast<size_t>(ls));
+        return sv.find(nd) != std::string_view::npos ? 1 : 0;
+    }
+    inline int64_t gsl_bridge_str8_at(uint64_t d, int64_t idx) noexcept {
+        int64_t len = gsl_bridge_len_str8(d);
+        int64_t i = idx < 0 ? (idx + len) : idx;
+        if (i < 0 || i >= len) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "[Geemeth Warning] IndexError: string index %lld out of bounds (len=%lld)",
+                          static_cast<long long>(idx), static_cast<long long>(len));
+            emit_warning(buf);
+            return 0;
+        }
+        return static_cast<int64_t>((d >> (i * 8)) & 0xFFULL);
+    }
+    inline int64_t gsl_bridge_str_at(int64_t ptr, int64_t idx) noexcept {
+        int64_t len = ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(ptr)[-1]) : 0;
+        int64_t i = idx < 0 ? (idx + len) : idx;
+        if (i < 0 || i >= len) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "[Geemeth Warning] IndexError: string index %lld out of bounds (len=%lld)",
+                          static_cast<long long>(idx), static_cast<long long>(len));
+            emit_warning(buf);
+            return 0;
+        }
+        const uint64_t* chunks = reinterpret_cast<const uint64_t*>(ptr);
+        return static_cast<int64_t>((chunks[i >> 3] >> ((i & 7) * 8)) & 0xFFULL);
+    }
+    inline int64_t gsl_bridge_str8_slice(uint64_t d, int64_t st, int64_t en) noexcept {
+        int64_t len = gsl_bridge_len_str8(d);
+        if (st < 0) st += len;
+        if (en < 0) en += len;
+        if (st < 0) st = 0;
+        if (en > len) en = len;
+        if (en <= st) return 0;
+        int64_t n = en - st;
+        uint64_t mask = (n >= 8) ? ~0ULL : ((1ULL << (n * 8)) - 1ULL);
+        return static_cast<int64_t>((d >> (st * 8)) & mask);
+    }
+    inline int64_t gsl_bridge_str_slice(int64_t ptr, int64_t st, int64_t en) noexcept {
+        int64_t len = ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(ptr)[-1]) : 0;
+        if (st < 0) st += len;
+        if (en < 0) en += len;
+        if (st < 0) st = 0;
+        if (en > len) en = len;
+        if (en <= st) return alloc_str_bytes(nullptr, 0);
+        const char* src = reinterpret_cast<const char*>(ptr) + st;
+        return alloc_str_bytes(src, en - st);
+    }
+    inline int64_t gsl_bridge_str_chars(int64_t ptr) noexcept {
+        int64_t len = ptr ? static_cast<int64_t>(reinterpret_cast<const uint64_t*>(ptr)[-1]) : 0;
+        int64_t* raw = new int64_t[static_cast<size_t>(len) + 1];
+        raw[0] = len;
+        const uint64_t* chunks = reinterpret_cast<const uint64_t*>(ptr);
+        for (int64_t i = 0; i < len; ++i) {
+            raw[i + 1] = static_cast<int64_t>((chunks[i >> 3] >> ((i & 7) * 8)) & 0xFFULL);
+        }
+        list_alloc().chunks.push_back(raw);
+        return reinterpret_cast<int64_t>(raw + 1);
+    }
+    inline int64_t gsl_bridge_str8_chars(uint64_t d) noexcept {
+        int64_t len = gsl_bridge_len_str8(d);
+        int64_t* raw = new int64_t[static_cast<size_t>(len) + 1];
+        raw[0] = len;
+        for (int64_t i = 0; i < len; ++i) raw[i + 1] = static_cast<int64_t>((d >> (i * 8)) & 0xFFULL);
+        list_alloc().chunks.push_back(raw);
+        return reinterpret_cast<int64_t>(raw + 1);
+    }
+    inline int64_t gsl_bridge_i64_to_str(int64_t v) noexcept {
+        char buf[32];
+        auto [p, _] = std::to_chars(buf, buf + sizeof(buf), v);
+        return alloc_str_bytes(buf, static_cast<int64_t>(p - buf));
+    }
+    inline int64_t gsl_bridge_f64_to_str(int64_t bits) noexcept {
+        double v = std::bit_cast<double>(bits);
+        char buf[48];
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+        auto [p, _] = std::to_chars(buf, buf + sizeof(buf), v);
+        return alloc_str_bytes(buf, static_cast<int64_t>(p - buf));
+#else
+        int n = std::snprintf(buf, sizeof(buf), "%.15g", v);
+        return alloc_str_bytes(buf, n > 0 ? static_cast<int64_t>(n) : 0);
+#endif
+    }
+    inline int64_t gsl_bridge_str_to_i64(int64_t ptr) noexcept {
+        if (!ptr) return 0;
+        const char* p = reinterpret_cast<const char*>(ptr);
+        int64_t len = static_cast<int64_t>(reinterpret_cast<const uint64_t*>(ptr)[-1]);
+        int64_t v = 0;
+        std::from_chars(p, p + len, v);
+        return v;
+    }
+    inline int64_t gsl_bridge_str8_to_i64(uint64_t d) noexcept {
+        int64_t len = gsl_bridge_len_str8(d);
+        const char* p = reinterpret_cast<const char*>(&d);
+        int64_t v = 0;
+        std::from_chars(p, p + len, v);
+        return v;
+    }
+    inline int64_t gsl_bridge_str_to_f64(int64_t ptr) noexcept {
+        if (!ptr) return 0;
+        const char* p = reinterpret_cast<const char*>(ptr);
+        int64_t len = static_cast<int64_t>(reinterpret_cast<const uint64_t*>(ptr)[-1]);
+        std::string tmp(p, static_cast<size_t>(len));
+        return std::bit_cast<int64_t>(std::strtod(tmp.c_str(), nullptr));
+    }
+    inline int64_t gsl_bridge_str8_to_f64(uint64_t d) noexcept {
+        char buf[9] = {};
+        std::memcpy(buf, &d, 8);
+        return std::bit_cast<int64_t>(std::strtod(buf, nullptr));
+    }
+
+    inline int64_t gsl_bridge_ipow(int64_t base, int64_t exp) noexcept {
+        if (exp < 0) return 0;
+        int64_t res = 1;
+        while (exp > 0) {
+            if (exp & 1) res *= base;
+            exp >>= 1;
+            if (exp > 0) base *= base;
+        }
+        return res;
+    }
     inline int64_t gsl_bridge_pow_f64(int64_t a_bits, int64_t b_bits) noexcept {
         double r = std::pow(std::bit_cast<double>(a_bits), std::bit_cast<double>(b_bits));
         return std::bit_cast<int64_t>(r);
     }
+
     inline int64_t gsl_bridge_alloc_list(int64_t count, int64_t init_val) noexcept {
         if (count < 0) count = 0;
         int64_t* raw = new int64_t[static_cast<size_t>(count) + 1];
@@ -194,6 +565,91 @@ extern "C" {
         for (int64_t i = 0; i < count; ++i) raw[i + 1] = init_val;
         list_alloc().chunks.push_back(raw);
         return reinterpret_cast<int64_t>(raw + 1);
+    }
+    inline int64_t gsl_bridge_list_slice(int64_t ptr, int64_t st, int64_t en) noexcept {
+        const int64_t* arr = reinterpret_cast<const int64_t*>(ptr);
+        int64_t len = arr[-1];
+        if (st < 0) st += len;
+        if (en < 0) en += len;
+        if (st < 0) st = 0;
+        if (en > len) en = len;
+        int64_t n = (en > st) ? (en - st) : 0;
+        int64_t* raw = new int64_t[static_cast<size_t>(n) + 1];
+        raw[0] = n;
+        if (n > 0) std::memcpy(raw + 1, arr + st, static_cast<size_t>(n) * sizeof(int64_t));
+        list_alloc().chunks.push_back(raw);
+        return reinterpret_cast<int64_t>(raw + 1);
+    }
+    inline int64_t gsl_bridge_list_has(int64_t ptr, int64_t val) noexcept {
+        const int64_t* arr = reinterpret_cast<const int64_t*>(ptr);
+        int64_t len = arr[-1];
+        for (int64_t i = 0; i < len; ++i) if (arr[i] == val) return 1;
+        return 0;
+    }
+
+    inline int64_t gsl_bridge_arr_oob_get(int64_t ptr, int64_t idx) noexcept {
+        const int64_t* arr = reinterpret_cast<const int64_t*>(ptr);
+        int64_t len = arr[-1];
+        if (idx < 0 && idx + len >= 0) return arr[idx + len];
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "[Geemeth Warning] IndexError: list index %lld out of bounds (len=%lld)",
+                      static_cast<long long>(idx), static_cast<long long>(len));
+        emit_warning(buf);
+        return 0;
+    }
+    inline void gsl_bridge_arr_oob_set(int64_t ptr, int64_t idx, int64_t val) noexcept {
+        int64_t* arr = reinterpret_cast<int64_t*>(ptr);
+        int64_t len = arr[-1];
+        if (idx < 0 && idx + len >= 0) { arr[idx + len] = val; return; }
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "[Geemeth Warning] IndexError: list assignment index %lld out of bounds (len=%lld)",
+                      static_cast<long long>(idx), static_cast<long long>(len));
+        emit_warning(buf);
+    }
+
+    inline int64_t gsl_bridge_dict_alloc(int64_t str_keys) noexcept {
+        auto* m = new FlatMap(str_keys != 0);
+        dict_alloc().maps.push_back(m);
+        return reinterpret_cast<int64_t>(m);
+    }
+    inline int64_t gsl_bridge_dict_get(int64_t d, int64_t k) noexcept {
+        auto* m = reinterpret_cast<FlatMap*>(d);
+        uint64_t out = 0;
+        if (!m->try_get(static_cast<uint64_t>(k), out)) {
+            emit_warning("[Geemeth Warning] KeyError: key not found in dict");
+            return 0;
+        }
+        return static_cast<int64_t>(out);
+    }
+    inline int64_t gsl_bridge_dict_get_def(int64_t d, int64_t k, int64_t def) noexcept {
+        auto* m = reinterpret_cast<FlatMap*>(d);
+        uint64_t out = 0;
+        return m->try_get(static_cast<uint64_t>(k), out) ? static_cast<int64_t>(out) : def;
+    }
+    inline int64_t gsl_bridge_dict_set(int64_t d, int64_t k, int64_t v) noexcept {
+        auto* m = reinterpret_cast<FlatMap*>(d);
+        m->set(static_cast<uint64_t>(k), static_cast<uint64_t>(v));
+        return v;
+    }
+    inline int64_t gsl_bridge_dict_has(int64_t d, int64_t k) noexcept {
+        auto* m = reinterpret_cast<FlatMap*>(d);
+        uint64_t out = 0;
+        return m->try_get(static_cast<uint64_t>(k), out) ? 1 : 0;
+    }
+    inline int64_t gsl_bridge_dict_len(int64_t d) noexcept {
+        return reinterpret_cast<FlatMap*>(d)->size();
+    }
+    inline int64_t gsl_bridge_dict_keys(int64_t d) noexcept {
+        return reinterpret_cast<FlatMap*>(d)->to_key_list();
+    }
+    inline int64_t gsl_bridge_dict_pop(int64_t d, int64_t k) noexcept {
+        auto* m = reinterpret_cast<FlatMap*>(d);
+        uint64_t out = 0;
+        if (!m->erase(static_cast<uint64_t>(k), out)) {
+            emit_warning("[Geemeth Warning] KeyError: pop key not found in dict");
+            return 0;
+        }
+        return static_cast<int64_t>(out);
     }
 }
 

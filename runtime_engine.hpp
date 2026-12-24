@@ -211,17 +211,23 @@ public:
     }
 
     JITFunc patch_function(const FunctionUnit& fn) noexcept {
+        for (const auto& w : fn.warnings) emit_warning(w.c_str());
+
         const auto& program = fn.lines;
         struct JumpReloc { size_t patch_offset; size_t target_line; };
+        struct OOBStub   { bool is_set; size_t jae_patch_off; size_t resume_off; };
         thread_local std::vector<size_t>    line_offsets;
         thread_local std::vector<JumpReloc> pending_jumps;
+        thread_local std::vector<OOBStub>   oob_stubs;
         line_offsets.assign(program.size() + 1, 0);
         pending_jumps.clear();
+        oob_stubs.clear();
 
         uint8_t k = 0;
         bool has_calls = false;
         bool uses_xmm  = false;
         size_t body_size = 0;
+        size_t num_chk   = 0;
 
         for (const auto& line : program) {
             for (int i = 0; i < line.op_count; ++i) {
@@ -230,10 +236,13 @@ public:
                 body_size += st.length;
 
                 if (op == OP_CALL || op == OP_INPUT_I64 || op == OP_PRINT_I64 ||
-                    op == OP_PRINT_STR || op == OP_CALL_VOID || op == OP_CALL_I64_1 || op == OP_CALL_I64_2) {
+                    op == OP_PRINT_STR || op == OP_CALL_VOID || op == OP_CALL_I64_1 ||
+                    op == OP_CALL_I64_2 || op == OP_CALL_I64_3 ||
+                    op == OP_ARR_GET_CHK || op == OP_ARR_SET_CHK) {
                     has_calls = true;
                 }
-                if (op >= OP_XMOV_RR) {
+                if (op == OP_ARR_GET_CHK || op == OP_ARR_SET_CHK) ++num_chk;
+                if (op >= OP_XMOV_RR && op <= OP_XRET_VAL) {
                     uses_xmm = true;
                     continue;
                 }
@@ -261,7 +270,7 @@ public:
         const uint8_t* epi_bytes = uses_xmm ? S_EPILOGUE_XMM : EPILOGUE_TABLE[has_calls ? 1 : 0][k].bytes;
         size_t         epi_len   = uses_xmm ? sizeof(S_EPILOGUE_XMM) : EPILOGUE_TABLE[has_calls ? 1 : 0][k].length;
 
-        size_t total_size = pro_len + body_size + epi_len + 8;
+        size_t total_size = pro_len + body_size + epi_len + 8 + num_chk * 64;
         size_t arena_off = arena.allocate(total_size);
         uint8_t* write_head = arena.rw_ptr + arena_off;
         size_t write_offset = 0;
@@ -324,6 +333,10 @@ public:
                     pending_jumps.push_back({ write_offset + 3, program.size() });
                 } else if (op == OP_XRET_VAL) {
                     pending_jumps.push_back({ write_offset + 6, program.size() });
+                } else if (op == OP_ARR_GET_CHK) {
+                    oob_stubs.push_back({ false, write_offset + 12, write_offset + 20 });
+                } else if (op == OP_ARR_SET_CHK) {
+                    oob_stubs.push_back({ true, write_offset + 14, write_offset + 23 });
                 }
                 operand_cursor += st.reloc_count;
                 write_offset += st.length;
@@ -334,6 +347,84 @@ public:
         write_head[write_offset++] = 0xC0;
         line_offsets[program.size()] = write_offset;
         std::memcpy(write_head + write_offset, epi_bytes, epi_len);
+        write_offset += epi_len;
+
+        // Emit out-of-line cold OOB stubs after epilogue so hot loops stay compact
+        for (const auto& s : oob_stubs) {
+            size_t stub_start = write_offset;
+            int32_t jae_rel = static_cast<int32_t>(stub_start) - static_cast<int32_t>(s.jae_patch_off + 4);
+            std::memcpy(write_head + s.jae_patch_off, &jae_rel, sizeof(jae_rel));
+
+            if (!s.is_set) {
+                uint64_t fn_addr = reinterpret_cast<uint64_t>(&gsl_bridge_arr_oob_get);
+#if defined(_WIN32)
+                static const uint8_t C_GET[] = {
+                    0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,
+                    0x48,0x89,0xC1,
+                    0x48,0xB8, 0,0,0,0,0,0,0,0,
+                    0x48,0x83,0xEC,0x20, 0xFF,0xD0, 0x48,0x83,0xC4,0x20,
+                    0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,
+                    0xE9, 0,0,0,0
+                };
+                std::memcpy(write_head + write_offset, C_GET, sizeof(C_GET));
+                std::memcpy(write_head + write_offset + 13, &fn_addr, 8);
+                size_t jmp_off = write_offset + sizeof(C_GET) - 4;
+                int32_t ret_rel = static_cast<int32_t>(s.resume_off) - static_cast<int32_t>(jmp_off + 4);
+                std::memcpy(write_head + jmp_off, &ret_rel, 4);
+                write_offset += sizeof(C_GET);
+#else
+                static const uint8_t C_GET[] = {
+                    0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,
+                    0x48,0x89,0xC7, 0x48,0x89,0xD6,
+                    0x48,0xB8, 0,0,0,0,0,0,0,0,
+                    0xFF,0xD0,
+                    0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5F,0x5E,
+                    0xE9, 0,0,0,0
+                };
+                std::memcpy(write_head + write_offset, C_GET, sizeof(C_GET));
+                std::memcpy(write_head + write_offset + 18, &fn_addr, 8);
+                size_t jmp_off = write_offset + sizeof(C_GET) - 4;
+                int32_t ret_rel = static_cast<int32_t>(s.resume_off) - static_cast<int32_t>(jmp_off + 4);
+                std::memcpy(write_head + jmp_off, &ret_rel, 4);
+                write_offset += sizeof(C_GET);
+#endif
+            } else {
+                uint64_t fn_addr = reinterpret_cast<uint64_t>(&gsl_bridge_arr_oob_set);
+#if defined(_WIN32)
+                static const uint8_t C_SET[] = {
+                    0x59,
+                    0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,
+                    0x49,0x89,0xC8, 0x48,0x89,0xC1,
+                    0x48,0xB8, 0,0,0,0,0,0,0,0,
+                    0x48,0x83,0xEC,0x20, 0xFF,0xD0, 0x48,0x83,0xC4,0x20,
+                    0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,
+                    0xE9, 0,0,0,0
+                };
+                std::memcpy(write_head + write_offset, C_SET, sizeof(C_SET));
+                std::memcpy(write_head + write_offset + 17, &fn_addr, 8);
+                size_t jmp_off = write_offset + sizeof(C_SET) - 4;
+                int32_t ret_rel = static_cast<int32_t>(s.resume_off) - static_cast<int32_t>(jmp_off + 4);
+                std::memcpy(write_head + jmp_off, &ret_rel, 4);
+                write_offset += sizeof(C_SET);
+#else
+                static const uint8_t C_SET[] = {
+                    0x59,
+                    0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,
+                    0x48,0x89,0xC7, 0x48,0x89,0xD6, 0x48,0x89,0xCA,
+                    0x48,0xB8, 0,0,0,0,0,0,0,0,
+                    0xFF,0xD0,
+                    0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5F,0x5E,
+                    0xE9, 0,0,0,0
+                };
+                std::memcpy(write_head + write_offset, C_SET, sizeof(C_SET));
+                std::memcpy(write_head + write_offset + 22, &fn_addr, 8);
+                size_t jmp_off = write_offset + sizeof(C_SET) - 4;
+                int32_t ret_rel = static_cast<int32_t>(s.resume_off) - static_cast<int32_t>(jmp_off + 4);
+                std::memcpy(write_head + jmp_off, &ret_rel, 4);
+                write_offset += sizeof(C_SET);
+#endif
+            }
+        }
 
         for (const auto& jmp : pending_jumps) {
             size_t target_off = line_offsets[jmp.target_line];

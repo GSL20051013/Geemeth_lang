@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace Geemeth {
@@ -21,6 +22,7 @@ using JITFunc = int64_t (*)(int64_t* ctx);
 
 struct FunctionUnit {
     std::vector<BytecodeLine> lines;
+    std::vector<std::string>  warnings;
 };
 
 } // namespace Geemeth

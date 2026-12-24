@@ -55,13 +55,71 @@ inline Val Compiler::logic_not(int target_slot) {
 }
 
 inline Val Compiler::comparison(int target_slot) {
-    bool pass_xmm = false;
-    Val lhs = additive(target_slot, pass_xmm);
+    Val lhs = additive(target_slot, false);
     Tok op = peek().type;
+
+    bool is_not_in = (op == Tok::Not && peek(1).type == Tok::In);
+    if (op == Tok::In || is_not_in) {
+        if (is_not_in) advance();
+        advance();
+        if (peek().type == Tok::Ident && ctx().unrolled_dicts.count(peek().text)) {
+            std::string dname = advance().text;
+            const auto& ud = ctx().unrolled_dicts[dname];
+            std::string kid = (lhs.type == TY_FLOAT) ? ("f:" + std::to_string(canonical_dict_key_bits(lhs))) :
+                              (lhs.type == TY_STR8)  ? ("s:" + std::string(reinterpret_cast<const char*>(&lhs.imm),
+                                                       static_cast<size_t>(gsl_bridge_len_str8(static_cast<uint64_t>(lhs.imm))))) :
+                              ("i:" + std::to_string(lhs.imm));
+            bool found = ud.entries.count(kid) && ud.entries.at(kid).present;
+            if (is_not_in) found = !found;
+            return Val{0, true, found ? 1 : 0, -1, TY_INT, true};
+        }
+        Val rhs = additive(-1, false);
+        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dh = dst_hw(dst, 0);
+        if (rhs.type == TY_DICT) {
+            if (lhs.type == TY_FLOAT) lhs = Val{0, true, static_cast<int64_t>(canonical_dict_key_bits(lhs)), -1, TY_FLOAT};
+            uint8_t ah = as_hw(rhs, 1);
+            uint8_t bh = as_hw(lhs, 2);
+            emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_dict_has));
+        } else if (rhs.type == TY_STR || rhs.type == TY_STR8) {
+            Val ls = promote_to_str(lhs);
+            Val rs = promote_to_str(rhs);
+            uint8_t ah = as_hw(ls, 1);
+            uint8_t bh = as_hw(rs, 2);
+            emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_str_in));
+        } else {
+            uint8_t ah = as_hw(rhs, 1);
+            uint8_t bh = as_hw(lhs, 2);
+            emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_list_has));
+        }
+        if (is_not_in) emit(OP_NOT_R, dh, dh);
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1, TY_INT, true};
+    }
+
     if (op == Tok::Eq || op == Tok::Ne || op == Tok::Lt ||
         op == Tok::Le || op == Tok::Gt || op == Tok::Ge) {
         advance();
         Val rhs = additive(-1, false);
+
+        if ((lhs.type == TY_STR || rhs.type == TY_STR) && (op == Tok::Eq || op == Tok::Ne)) {
+            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t dh = dst_hw(dst, 0);
+            if (lhs.type == TY_STR && rhs.type == TY_STR) {
+                uint8_t ah = as_hw(lhs, 1);
+                uint8_t bh = as_hw(rhs, 2);
+                emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_str_eq));
+            } else {
+                Val sp = (lhs.type == TY_STR) ? lhs : rhs;
+                Val s8 = (lhs.type == TY_STR) ? rhs : lhs;
+                uint8_t ah = as_hw(sp, 1);
+                uint8_t bh = as_hw(s8, 2);
+                emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_str_eq_str8));
+            }
+            if (op == Tok::Ne) emit(OP_NOT_R, dh, dh);
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_INT, true};
+        }
 
         if (lhs.type == TY_FLOAT || rhs.type == TY_FLOAT) {
             if (lhs.is_const && rhs.is_const) {
@@ -114,19 +172,25 @@ inline Val Compiler::additive(int target_slot, bool target_is_xmm) {
         Val rhs = multiplicative(-1, false);
         bool more = (peek().type == Tok::Plus || peek().type == Tok::Minus);
 
-        if (op == Tok::Plus && lhs.type == TY_STR8 && rhs.type == TY_STR8) {
-            if (lhs.is_const && rhs.is_const) {
-                uint64_t r = gsl_bridge_concat_str8(static_cast<uint64_t>(lhs.imm), static_cast<uint64_t>(rhs.imm));
-                lhs = Val{0, true, static_cast<int64_t>(r), -1, TY_STR8, false};
-                continue;
+        if (op == Tok::Plus && (lhs.type == TY_STR || lhs.type == TY_STR8 || rhs.type == TY_STR || rhs.type == TY_STR8)) {
+            if (lhs.type == TY_STR8 && rhs.type == TY_STR8 && lhs.is_const && rhs.is_const) {
+                int64_t la = gsl_bridge_len_str8(static_cast<uint64_t>(lhs.imm));
+                int64_t lb = gsl_bridge_len_str8(static_cast<uint64_t>(rhs.imm));
+                if (la + lb <= 8) {
+                    uint64_t r = gsl_bridge_concat_str8(static_cast<uint64_t>(lhs.imm), static_cast<uint64_t>(rhs.imm));
+                    lhs = Val{0, true, static_cast<int64_t>(r), -1, TY_STR8, false};
+                    continue;
+                }
             }
+            Val ls = promote_to_str(lhs);
+            Val rs = promote_to_str(rhs);
             uint8_t dst = (!more && !target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t lh = as_hw(lhs, 1);
-            uint8_t rh = as_hw(rhs, 2);
+            uint8_t lh = as_hw(ls, 1);
+            uint8_t rh = as_hw(rs, 2);
             uint8_t dh = dst_hw(dst, 0);
-            emit(OP_CALL_I64_2, dh, lh, rh, reinterpret_cast<uint64_t>(&gsl_bridge_concat_str8));
+            emit(OP_CALL_I64_2, dh, lh, rh, reinterpret_cast<uint64_t>(&gsl_bridge_str_cat));
             commit_dst(dst, dh);
-            lhs = Val{dst, false, 0, -1, TY_STR8, false};
+            lhs = Val{dst, false, 0, -1, TY_STR, false};
             continue;
         }
 
@@ -143,18 +207,10 @@ inline Val Compiler::additive(int target_slot, bool target_is_xmm) {
             uint8_t lx = as_xmm(lhs, 0);
             uint8_t rx = as_xmm(rhs, 1);
             uint8_t xop = (op == Tok::Plus) ? OP_XADD_RR : OP_XSUB_RR;
-            if (dx == lx) {
-                emit(xop, dx, rx);
-            } else if (dx == rx && op == Tok::Plus) {
-                emit(OP_XADD_RR, dx, lx);
-            } else if (dx == rx) {
-                emit(OP_XMOV_RR, 2, lx);
-                emit(OP_XSUB_RR, 2, rx);
-                emit(OP_XMOV_RR, dx, 2);
-            } else {
-                emit(OP_XMOV_RR, dx, lx);
-                emit(xop, dx, rx);
-            }
+            if (dx == lx) emit(xop, dx, rx);
+            else if (dx == rx && op == Tok::Plus) emit(OP_XADD_RR, dx, lx);
+            else if (dx == rx) { emit(OP_XMOV_RR, 2, lx); emit(OP_XSUB_RR, 2, rx); emit(OP_XMOV_RR, dx, 2); }
+            else { emit(OP_XMOV_RR, dx, lx); emit(xop, dx, rx); }
             lhs = Val{dx, false, 0, -1, TY_FLOAT, false, true};
             continue;
         }
@@ -216,18 +272,10 @@ inline Val Compiler::multiplicative(int target_slot, bool target_is_xmm) {
             uint8_t lx = as_xmm(lhs, 0);
             uint8_t rx = as_xmm(rhs, 1);
             uint8_t xop = (op == Tok::Star) ? OP_XMUL_RR : OP_XDIV_RR;
-            if (dx == lx) {
-                emit(xop, dx, rx);
-            } else if (dx == rx && op == Tok::Star) {
-                emit(OP_XMUL_RR, dx, lx);
-            } else if (dx == rx) {
-                emit(OP_XMOV_RR, 2, lx);
-                emit(OP_XDIV_RR, 2, rx);
-                emit(OP_XMOV_RR, dx, 2);
-            } else {
-                emit(OP_XMOV_RR, dx, lx);
-                emit(xop, dx, rx);
-            }
+            if (dx == lx) emit(xop, dx, rx);
+            else if (dx == rx && op == Tok::Star) emit(OP_XMUL_RR, dx, lx);
+            else if (dx == rx) { emit(OP_XMOV_RR, 2, lx); emit(OP_XDIV_RR, 2, rx); emit(OP_XMOV_RR, dx, 2); }
+            else { emit(OP_XMOV_RR, dx, lx); emit(xop, dx, rx); }
             lhs = Val{dx, false, 0, -1, TY_FLOAT, false, true};
             continue;
         }
@@ -266,12 +314,8 @@ inline Val Compiler::multiplicative(int target_slot, bool target_is_xmm) {
             uint32_t C = static_cast<uint32_t>(rhs.imm);
             uint8_t lh = as_hw(lhs, 1);
             uint8_t dh = dst_hw(dst, 1);
-            if (lhs.u31) {
-                emit(OP_MOD_POW2_U32_FAST, dh, lh, C - 1u);
-                res_u31 = true;
-            } else {
-                emit(OP_MOD_POW2_U32, dh, lh, C - 1u, C);
-            }
+            if (lhs.u31) { emit(OP_MOD_POW2_U32_FAST, dh, lh, C - 1u); res_u31 = true; }
+            else emit(OP_MOD_POW2_U32, dh, lh, C - 1u, C);
             commit_dst(dst, dh);
         } else if (rhs.is_const && rhs.imm >= 3 && rhs.imm < (1LL << 30) &&
                    (static_cast<uint32_t>(rhs.imm) & (static_cast<uint32_t>(rhs.imm) - 1)) != 0) {
@@ -334,7 +378,73 @@ inline Val Compiler::unary(int target_slot, bool target_is_xmm) {
         commit_dst(dst, dh);
         return Val{dst, false, 0, -1, TY_INT, false};
     }
-    return postfix(target_is_xmm ? -1 : target_slot);
+    return power(target_slot, target_is_xmm);
+}
+
+inline Val Compiler::power(int target_slot, bool target_is_xmm) {
+    Val lhs = postfix(target_is_xmm ? -1 : target_slot);
+    if (match(Tok::Pow)) {
+        Val rhs = unary(-1, false);
+        bool use_float = (lhs.type == TY_FLOAT || rhs.type == TY_FLOAT || (rhs.is_const && rhs.imm < 0));
+        if (use_float) {
+            Val fa = promote_to_float(lhs);
+            Val fb = promote_to_float(rhs);
+            if (fa.is_const && fb.is_const) {
+                double r = std::pow(std::bit_cast<double>(fa.imm), std::bit_cast<double>(fb.imm));
+                return Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false, false};
+            }
+            if (fb.is_const) {
+                double e = std::bit_cast<double>(fb.imm);
+                if (e == 2.0) {
+                    uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+                    uint8_t ax = as_xmm(fa, 0);
+                    emit(OP_XMOV_RR, dx, ax);
+                    emit(OP_XMUL_RR, dx, dx);
+                    return Val{dx, false, 0, -1, TY_FLOAT, false, true};
+                }
+                if (e == 0.5) {
+                    uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+                    uint8_t ax = as_xmm(fa, 0);
+                    emit(OP_XSQRT_R, dx, ax);
+                    return Val{dx, false, 0, -1, TY_FLOAT, false, true};
+                }
+            }
+            uint8_t tmp = alloc_temp();
+            uint8_t dh = dst_hw(tmp, 0);
+            uint8_t ah = as_hw(fa, 1);
+            uint8_t bh = as_hw(fb, 2);
+            emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_pow_f64));
+            uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+            emit(OP_GP2X, dx, dh);
+            return Val{dx, false, 0, -1, TY_FLOAT, false, true};
+        }
+
+        if (lhs.is_const && rhs.is_const) {
+            int64_t r = gsl_bridge_ipow(lhs.imm, rhs.imm);
+            return Val{0, true, r, -1, TY_INT, (r >= 0 && r <= 0x7FFFFFFFLL)};
+        }
+        if (rhs.is_const) {
+            if (rhs.imm == 0) return Val{0, true, 1, -1, TY_INT, true};
+            if (rhs.imm == 1) return lhs;
+            if (rhs.imm == 2) {
+                uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+                uint8_t lh = as_hw(lhs, 0);
+                uint8_t dh = dst_hw(dst, 0);
+                if (dh != lh) emit(OP_MOV_RR, dh, lh);
+                emit(OP_MUL_RR, dh, dh);
+                commit_dst(dst, dh);
+                return Val{dst, false, 0, -1, TY_INT, false};
+            }
+        }
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dh = dst_hw(dst, 0);
+        uint8_t ah = as_hw(lhs, 1);
+        uint8_t bh = as_hw(rhs, 2);
+        emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_ipow));
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1, TY_INT, false};
+    }
+    return lhs;
 }
 
 inline Val Compiler::emit_method_call(Val obj, const std::string& mname, int target_slot) {
@@ -344,6 +454,32 @@ inline Val Compiler::emit_method_call(Val obj, const std::string& mname, int tar
         match(Tok::Comma);
     }
     match(Tok::RParen);
+
+    if (obj.type == TY_DICT) {
+        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dh = dst_hw(dst, 0);
+        if (mname == "get" && !args.empty()) {
+            Val k = args[0];
+            if (k.type == TY_FLOAT) k = Val{0, true, static_cast<int64_t>(canonical_dict_key_bits(k)), -1, TY_FLOAT};
+            Val def_v = (args.size() >= 2) ? args[1] : Val{0, true, 0};
+            uint8_t mh = as_hw(obj, 1);
+            uint8_t kh = as_hw(k, 2);
+            uint8_t vh = as_hw(def_v, 3);
+            emit(OP_CALL_I64_3, dh, mh, kh, vh, reinterpret_cast<uint64_t>(&gsl_bridge_dict_get_def));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_INT, false};
+        }
+        if (mname == "pop" && !args.empty()) {
+            Val k = args[0];
+            if (k.type == TY_FLOAT) k = Val{0, true, static_cast<int64_t>(canonical_dict_key_bits(k)), -1, TY_FLOAT};
+            uint8_t mh = as_hw(obj, 1);
+            uint8_t kh = as_hw(k, 2);
+            emit(OP_CALL_I64_2, dh, mh, kh, reinterpret_cast<uint64_t>(&gsl_bridge_dict_pop));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_INT, false};
+        }
+        return Val{0, true, 0};
+    }
 
     if (obj.cls_idx < 0) return Val{0, true, 0};
     int mi = classes[obj.cls_idx].find_method(mname);
@@ -379,9 +515,13 @@ inline Val Compiler::emit_method_call(Val obj, const std::string& mname, int tar
 }
 
 inline Val Compiler::postfix(int target_slot) {
+    last_expr_ident.clear();
     Val cur_v = primary(target_slot, false);
+    std::string cur_ident = last_expr_ident;
+
     while (peek().type == Tok::Dot || peek().type == Tok::LBracket) {
         if (match(Tok::Dot)) {
+            cur_ident.clear();
             std::string member = advance().text;
             if (match(Tok::LParen)) {
                 cur_v = emit_method_call(cur_v, member, target_slot);
@@ -444,32 +584,126 @@ inline Val Compiler::postfix(int target_slot) {
                 }
             }
         } else if (match(Tok::LBracket)) {
-            Val idx = expr();
-            match(Tok::RBracket);
-            if (cur_v.type == TY_STR8) {
+            if (!cur_ident.empty() && ctx().unrolled_dicts.count(cur_ident)) {
+                size_t ki = cur;
+                std::string kid; Val kv;
+                parse_const_dict_key_at(ki, kid, kv);
+                cur = ki;
+                match(Tok::RBracket);
+                const auto& ud = ctx().unrolled_dicts[cur_ident];
+                auto it = ud.entries.find(kid);
+                if (it == ud.entries.end() || !it->second.present) {
+                    funcs[ctx().fn_id].warnings.push_back(
+                        "[Geemeth Warning] KeyError: key '" + kid + "' not found in dict (defaulting to 0)");
+                    cur_v = Val{0, true, 0, -1, TY_INT, true};
+                } else {
+                    const auto& ent = it->second;
+                    cur_v = Val{ent.slot, false, 0, -1, ent.type,
+                                (!ent.is_xmm && ctx().slot_u31[ent.slot]), ent.is_xmm};
+                }
+                cur_ident.clear();
+                continue;
+            }
+
+            bool is_slice = false;
+            Val st_val{0, true, 0}, en_val{0, true, INT64_MAX};
+            if (match(Tok::Colon)) {
+                is_slice = true;
+                if (peek().type != Tok::RBracket) en_val = expr();
+                match(Tok::RBracket);
+            } else {
+                st_val = expr();
+                if (match(Tok::Colon)) {
+                    is_slice = true;
+                    if (peek().type != Tok::RBracket) en_val = expr();
+                    match(Tok::RBracket);
+                } else {
+                    match(Tok::RBracket);
+                }
+            }
+
+            if (is_slice) {
+                uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+                uint8_t dh = dst_hw(dst, 0);
+                uint8_t ah = as_hw(cur_v, 1);
+                uint8_t bh = as_hw(st_val, 2);
+                uint8_t ch = as_hw(en_val, 3);
+                if (cur_v.type == TY_STR8) {
+                    emit(OP_CALL_I64_3, dh, ah, bh, ch, reinterpret_cast<uint64_t>(&gsl_bridge_str8_slice));
+                    commit_dst(dst, dh);
+                    cur_v = Val{dst, false, 0, -1, TY_STR8, false};
+                } else if (cur_v.type == TY_STR) {
+                    emit(OP_CALL_I64_3, dh, ah, bh, ch, reinterpret_cast<uint64_t>(&gsl_bridge_str_slice));
+                    commit_dst(dst, dh);
+                    cur_v = Val{dst, false, 0, -1, TY_STR, false};
+                } else {
+                    emit(OP_CALL_I64_3, dh, ah, bh, ch, reinterpret_cast<uint64_t>(&gsl_bridge_list_slice));
+                    commit_dst(dst, dh);
+                    cur_v = Val{dst, false, 0, -1, TY_LIST, false};
+                }
+                cur_ident.clear();
+                continue;
+            }
+
+            Val idx = st_val;
+            if (cur_v.type == TY_DICT) {
+                if (idx.type == TY_FLOAT) idx = Val{0, true, static_cast<int64_t>(canonical_dict_key_bits(idx)), -1, TY_FLOAT};
+                uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+                uint8_t dh = dst_hw(dst, 0);
+                uint8_t mh = as_hw(cur_v, 1);
+                uint8_t kh = as_hw(idx, 2);
+                emit(OP_CALL_I64_2, dh, mh, kh, reinterpret_cast<uint64_t>(&gsl_bridge_dict_get));
+                ValType dvty = (!cur_ident.empty() && ctx().dict_val_types.count(cur_ident))
+                               ? ctx().dict_val_types[cur_ident] : TY_INT;
+                if (dvty == TY_FLOAT) {
+                    uint8_t dx = alloc_xtemp();
+                    emit(OP_GP2X, dx, dh);
+                    cur_v = Val{dx, false, 0, -1, TY_FLOAT, false, true};
+                } else {
+                    commit_dst(dst, dh);
+                    cur_v = Val{dst, false, 0, -1, dvty, false};
+                }
+            } else if (cur_v.type == TY_STR8) {
                 if (cur_v.is_const && idx.is_const) {
-                    uint64_t ch = (idx.imm >= 0 && idx.imm < 8)
-                                  ? ((static_cast<uint64_t>(cur_v.imm) >> (idx.imm * 8)) & 0xFFULL)
-                                  : 0ULL;
-                    cur_v = Val{0, true, static_cast<int64_t>(ch), -1, TY_STR8, false};
+                    int64_t len = gsl_bridge_len_str8(static_cast<uint64_t>(cur_v.imm));
+                    int64_t ii = (idx.imm < 0) ? (idx.imm + len) : idx.imm;
+                    if (ii >= 0 && ii < len) {
+                        uint64_t ch = (static_cast<uint64_t>(cur_v.imm) >> (ii * 8)) & 0xFFULL;
+                        cur_v = Val{0, true, static_cast<int64_t>(ch), -1, TY_STR8, false};
+                    } else {
+                        funcs[ctx().fn_id].warnings.push_back(
+                            "[Geemeth Warning] IndexError: string index " + std::to_string(idx.imm) +
+                            " out of bounds (len=" + std::to_string(len) + ")");
+                        cur_v = Val{0, true, 0, -1, TY_STR8, false};
+                    }
                 } else {
                     uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-                    uint8_t sh = as_hw(cur_v, 0);
-                    uint8_t ih = as_hw(idx, 1);
+                    uint8_t sh = as_hw(cur_v, 1);
+                    uint8_t ih = as_hw(idx, 2);
                     uint8_t dh = dst_hw(dst, 0);
-                    emit(OP_STR8_GET, dh, sh, ih);
+                    emit(OP_CALL_I64_2, dh, sh, ih, reinterpret_cast<uint64_t>(&gsl_bridge_str8_at));
                     commit_dst(dst, dh);
                     cur_v = Val{dst, false, 0, -1, TY_STR8, false};
                 }
+            } else if (cur_v.type == TY_STR) {
+                uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+                uint8_t sh = as_hw(cur_v, 1);
+                uint8_t ih = as_hw(idx, 2);
+                uint8_t dh = dst_hw(dst, 0);
+                emit(OP_CALL_I64_2, dh, sh, ih, reinterpret_cast<uint64_t>(&gsl_bridge_str_at));
+                commit_dst(dst, dh);
+                cur_v = Val{dst, false, 0, -1, TY_STR8, false};
             } else {
+                bool in_b = !cur_ident.empty() && is_proven_inbounds(idx, cur_ident);
                 uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
                 uint8_t ah = as_hw(cur_v, 0);
                 uint8_t ih = as_hw(idx, 1);
                 uint8_t dh = dst_hw(dst, 0);
-                emit(OP_ARR_GET, dh, ah, ih);
+                emit(in_b ? OP_ARR_GET : OP_ARR_GET_CHK, dh, ah, ih);
                 commit_dst(dst, dh);
                 cur_v = Val{dst, false, 0, -1, TY_INT, false};
             }
+            cur_ident.clear();
         }
     }
     return cur_v;
@@ -488,7 +722,42 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
         std::string s = advance().text;
         if (s.size() <= 8) return Val{0, true, pack_str8(s), -1, TY_STR8, false};
         const char* sp = intern_str(s);
-        return Val{0, true, reinterpret_cast<int64_t>(sp), -1, TY_STR_PTR, false};
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dh = dst_hw(dst, 0);
+        uint8_t ah = as_hw(Val{0, true, reinterpret_cast<int64_t>(sp)}, 1);
+        uint8_t bh = as_hw(Val{0, true, static_cast<int64_t>(s.size())}, 2);
+        emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&alloc_str_bytes));
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1, TY_STR, false};
+    }
+
+    if (match(Tok::LBrace)) {
+        std::vector<std::pair<Val, Val>> items;
+        bool has_str_ptr_key = false;
+        while (peek().type != Tok::RBrace && peek().type != Tok::Eof) {
+            Val k = expr();
+            match(Tok::Colon);
+            Val v = expr();
+            if (k.type == TY_STR) has_str_ptr_key = true;
+            if (k.type == TY_FLOAT) k = Val{0, true, static_cast<int64_t>(canonical_dict_key_bits(k)), -1, TY_FLOAT};
+            items.push_back({k, v});
+            match(Tok::Comma);
+        }
+        match(Tok::RBrace);
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dh = dst_hw(dst, 0);
+        uint8_t kh_flag = as_hw(Val{0, true, has_str_ptr_key ? 1 : 0}, 1);
+        emit(OP_CALL_I64_1, dh, kh_flag, reinterpret_cast<uint64_t>(&gsl_bridge_dict_alloc));
+        commit_dst(dst, dh);
+        for (const auto& [k, v] : items) {
+            uint8_t tmp = alloc_temp();
+            uint8_t th = dst_hw(tmp, 0);
+            uint8_t mh = as_hw(Val{dst, false, 0}, 1);
+            uint8_t kh = as_hw(k, 2);
+            uint8_t vh = as_hw(v, 3);
+            emit(OP_CALL_I64_3, th, mh, kh, vh, reinterpret_cast<uint64_t>(&gsl_bridge_dict_set));
+        }
+        return Val{dst, false, 0, -1, TY_DICT, false};
     }
 
     if (match(Tok::LBracket)) {
@@ -506,7 +775,7 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
             uint8_t vh = as_hw(elems[0], 2);
             emit(OP_CALL_I64_2, dh, ch, vh, reinterpret_cast<uint64_t>(&gsl_bridge_alloc_list));
             commit_dst(dst, dh);
-            return Val{dst, false, 0, -1, TY_INT, false};
+            return Val{dst, false, 0, -1, TY_LIST, false};
         }
         uint8_t ch = as_hw(Val{0, true, static_cast<int64_t>(elems.size())}, 1);
         uint8_t zh = as_hw(Val{0, true, 0}, 2);
@@ -518,13 +787,29 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
             uint8_t vh = as_hw(elems[i], 2);
             emit(OP_ARR_SET, ah, ih, vh);
         }
-        return Val{dst, false, 0, -1, TY_INT, false};
+        return Val{dst, false, 0, -1, TY_LIST, false};
     }
 
     if (match(Tok::Len)) {
         match(Tok::LParen);
+        if (peek().type == Tok::Ident && peek(1).type == Tok::RParen && ctx().unrolled_dicts.count(peek().text)) {
+            std::string dname = advance().text;
+            match(Tok::RParen);
+            const auto& ud = ctx().unrolled_dicts[dname];
+            if (ud.len_known) return Val{0, true, ud.const_len, -1, TY_INT, true};
+        }
+        last_expr_ident.clear();
         Val arg = expr();
+        std::string arg_ident = last_expr_ident;
         match(Tok::RParen);
+        if (arg.type == TY_DICT) {
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t ah = as_hw(arg, 1);
+            uint8_t dh = dst_hw(dst, 0);
+            emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(&gsl_bridge_dict_len));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_INT, true};
+        }
         if (arg.type == TY_STR8) {
             if (arg.is_const) {
                 return Val{0, true, gsl_bridge_len_str8(static_cast<uint64_t>(arg.imm)), -1, TY_INT, true};
@@ -536,12 +821,20 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
             commit_dst(dst, dh);
             return Val{dst, false, 0, -1, TY_INT, true};
         }
+        last_len_ident = arg_ident;
         uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         uint8_t ah = as_hw(arg, 1);
         uint8_t dh = dst_hw(dst, 0);
         emit(OP_LEN_ARR, dh, ah);
         commit_dst(dst, dh);
         return Val{dst, false, 0, -1, TY_INT, true};
+    }
+
+    if (match(Tok::StrCast)) {
+        match(Tok::LParen);
+        Val inner = expr();
+        match(Tok::RParen);
+        return promote_to_str(inner);
     }
 
     if (match(Tok::IntCast)) {
@@ -562,6 +855,22 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
         }
         Val inner = expr(target_is_xmm ? -1 : target_slot, false);
         match(Tok::RParen);
+        if (inner.type == TY_STR) {
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t ah = as_hw(inner, 1);
+            uint8_t dh = dst_hw(dst, 0);
+            emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(&gsl_bridge_str_to_i64));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_INT, false};
+        }
+        if (inner.type == TY_STR8) {
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t ah = as_hw(inner, 1);
+            uint8_t dh = dst_hw(dst, 0);
+            emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(&gsl_bridge_str8_to_i64));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_INT, false};
+        }
         if (inner.type == TY_FLOAT) {
             if (inner.is_const) {
                 int64_t iv = static_cast<int64_t>(std::bit_cast<double>(inner.imm));
@@ -597,6 +906,18 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
         }
         Val inner = expr(target_slot, target_is_xmm);
         match(Tok::RParen);
+        if (inner.type == TY_STR || inner.type == TY_STR8) {
+            uint8_t tmp = alloc_temp();
+            uint8_t ah = as_hw(inner, 1);
+            uint8_t dh = dst_hw(tmp, 0);
+            uint64_t fn_addr = (inner.type == TY_STR)
+                ? reinterpret_cast<uint64_t>(&gsl_bridge_str_to_f64)
+                : reinterpret_cast<uint64_t>(&gsl_bridge_str8_to_f64);
+            emit(OP_CALL_I64_1, dh, ah, fn_addr);
+            uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+            emit(OP_GP2X, dx, dh);
+            return Val{dx, false, 0, -1, TY_FLOAT, false, true};
+        }
         return promote_to_float(inner);
     }
 
@@ -609,9 +930,9 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
         match(Tok::RParen);
         uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         uint8_t dh = dst_hw(dst, 0);
-        emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(&gsl_bridge_input), dh);
+        emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(&gsl_bridge_input_str), dh);
         commit_dst(dst, dh);
-        return Val{dst, false, 0, -1, TY_INT, false};
+        return Val{dst, false, 0, -1, TY_STR, false};
     }
 
     if (peek().type == Tok::Ident) {
@@ -710,8 +1031,18 @@ inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
                     return Val{dx, false, 0, rcls, TY_FLOAT, false, true};
                 }
                 commit_dst(dst, dh);
+            } else {
+                funcs[ctx().fn_id].warnings.push_back(
+                    "[Geemeth Warning] NameError: function '" + name + "' is not defined");
+                return Val{0, true, 0, -1, TY_INT, true};
             }
             return Val{dst, false, 0, rcls, rty, false};
+        }
+
+        last_expr_ident = name;
+        if (!ctx().var_defined.count(name)) {
+            warn_undefined_var(name);
+            return Val{0, true, 0, -1, TY_INT, true};
         }
         ValType vty = ctx().var_types.count(name) ? ctx().var_types[name] : TY_INT;
         if (vty == TY_FLOAT) {

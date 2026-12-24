@@ -21,9 +21,13 @@ class Compiler {
     std::unordered_map<std::string, size_t>  func_ids;
     std::unordered_map<std::string, int>     func_ret_cls;
     std::unordered_map<std::string, ValType> func_ret_type;
+    std::unordered_map<std::string, int64_t> const_list_lens;
+    std::unordered_map<std::string, const char*> str_pool;
     std::vector<FuncContext> ctx_stack;
     std::vector<char*> string_arena;
     ExecutionEngine* engine_ptr{nullptr};
+    std::string last_len_ident;
+    std::string last_expr_ident;
 
     const Token& peek(size_t off = 0) const noexcept {
         return (cur + off < toks.size()) ? toks[cur + off] : toks.back();
@@ -49,6 +53,12 @@ class Compiler {
             d |= static_cast<uint64_t>(static_cast<uint8_t>(sv[i])) << (i * 8);
         }
         return static_cast<int64_t>(d);
+    }
+
+    static uint64_t canonical_dict_key_bits(Val k) noexcept {
+        uint64_t raw = static_cast<uint64_t>(k.imm);
+        if (k.type == TY_FLOAT && ((raw << 1) == 0)) return 0; // canonicalize -0.0 -> +0.0
+        return raw;
     }
 
     static uint8_t alloc_slot_from(FuncContext& fctx) {
@@ -83,7 +93,16 @@ class Compiler {
         return s;
     }
 
-    // Returns either hardware XMM register (6..15) or spilled frame slot (if >10 float vars)
+    void warn_undefined_var(const std::string& name) {
+        funcs[ctx().fn_id].warnings.push_back(
+            "[Geemeth Warning] NameError: name '" + name + "' is not defined (defaulting to 0)");
+        uint8_t s = get_var(name);
+        ctx().var_defined.insert(name);
+        ctx().var_types[name] = TY_INT;
+        ctx().slot_u31[s] = true;
+        store_val_to_slot(s, Val{0, true, 0, -1, TY_INT, true});
+    }
+
     std::pair<uint8_t, bool> get_xmm_var(const std::string& name) {
         auto& xm = ctx().xmm_var_slots;
         auto it = xm.find(name);
@@ -98,7 +117,6 @@ class Compiler {
         }
         uint8_t mem_s = alloc_slot_from(ctx());
         if (mem_s < 16) {
-            // Ensure spilled XMM slot index doesn't collide with 6..15 XMM tag
             uint8_t tmp_s = ctx().min_spill_slot < 16 ? 16 : ctx().min_spill_slot;
             if (ctx().next_var_slot < tmp_s) ctx().next_var_slot = tmp_s;
             mem_s = ctx().next_var_slot++;
@@ -114,7 +132,7 @@ class Compiler {
 
     uint8_t alloc_xtemp() {
         if (ctx().next_xmm_temp <= 5) return ctx().next_xmm_temp++;
-        return 3; // wrap xmm3..xmm5
+        return 3;
     }
 
     void reset_temps() noexcept {
@@ -123,9 +141,12 @@ class Compiler {
     }
 
     const char* intern_str(const std::string& s) {
+        auto it = str_pool.find(s);
+        if (it != str_pool.end()) return it->second;
         char* p = new char[s.size() + 1];
         std::memcpy(p, s.c_str(), s.size() + 1);
         string_arena.push_back(p);
+        str_pool[s] = p;
         return p;
     }
 
@@ -251,6 +272,178 @@ class Compiler {
         return Val{xr, false, 0, -1, TY_FLOAT, false, true};
     }
 
+    Val promote_to_str(Val v) {
+        if (v.type == TY_STR) return v;
+        if (v.type == TY_STR8) {
+            uint8_t dst = alloc_temp();
+            uint8_t sh = as_hw(v, 1);
+            uint8_t dh = dst_hw(dst, 0);
+            emit(OP_CALL_I64_1, dh, sh, reinterpret_cast<uint64_t>(&gsl_bridge_str8_to_str));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_STR, false, false};
+        }
+        if (v.type == TY_FLOAT) {
+            uint8_t dst = alloc_temp();
+            uint8_t xr = as_xmm(v, 0);
+            emit(OP_X2GP, 1, xr);
+            uint8_t dh = dst_hw(dst, 0);
+            emit(OP_CALL_I64_1, dh, 1, reinterpret_cast<uint64_t>(&gsl_bridge_f64_to_str));
+            commit_dst(dst, dh);
+            return Val{dst, false, 0, -1, TY_STR, false, false};
+        }
+        uint8_t dst = alloc_temp();
+        uint8_t ih = as_hw(v, 1);
+        uint8_t dh = dst_hw(dst, 0);
+        emit(OP_CALL_I64_1, dh, ih, reinterpret_cast<uint64_t>(&gsl_bridge_i64_to_str));
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1, TY_STR, false, false};
+    }
+
+    bool parse_const_dict_key_at(size_t& idx, std::string& key_id, Val& out_val) const noexcept {
+        if (idx >= toks.size()) return false;
+        const Token& tk = toks[idx];
+        if (tk.type == Tok::IntLit) {
+            key_id = "i:" + std::to_string(tk.val);
+            out_val = Val{0, true, tk.val, -1, TY_INT, (tk.val >= 0 && tk.val <= 0x7FFFFFFFLL)};
+            ++idx;
+            return true;
+        }
+        if (tk.type == Tok::True || tk.type == Tok::False) {
+            key_id = "i:" + std::to_string(tk.val);
+            out_val = Val{0, true, tk.val, -1, TY_INT, true};
+            ++idx;
+            return true;
+        }
+        if (tk.type == Tok::FloatLit) {
+            uint64_t raw = static_cast<uint64_t>(tk.val);
+            if ((raw << 1) == 0) raw = 0;
+            key_id = "f:" + std::to_string(raw);
+            out_val = Val{0, true, static_cast<int64_t>(raw), -1, TY_FLOAT};
+            ++idx;
+            return true;
+        }
+        if (tk.type == Tok::Minus && idx + 1 < toks.size()) {
+            const Token& nt = toks[idx + 1];
+            if (nt.type == Tok::IntLit) {
+                int64_t v = -nt.val;
+                key_id = "i:" + std::to_string(v);
+                out_val = Val{0, true, v, -1, TY_INT, (v >= 0 && v <= 0x7FFFFFFFLL)};
+                idx += 2;
+                return true;
+            }
+            if (nt.type == Tok::FloatLit) {
+                double d = -std::bit_cast<double>(nt.val);
+                uint64_t raw = std::bit_cast<uint64_t>(d);
+                if ((raw << 1) == 0) raw = 0;
+                key_id = "f:" + std::to_string(raw);
+                out_val = Val{0, true, static_cast<int64_t>(raw), -1, TY_FLOAT};
+                idx += 2;
+                return true;
+            }
+        }
+        if (tk.type == Tok::StrLit) {
+            key_id = "s:" + tk.text;
+            if (tk.text.size() <= 8) {
+                out_val = Val{0, true, pack_str8(tk.text), -1, TY_STR8};
+            } else {
+                out_val = Val{0, true, 0, -1, TY_STR};
+            }
+            ++idx;
+            return true;
+        }
+        return false;
+    }
+
+    // Check if `dict_name` initialized at `brace_pos` only ever uses <=8 constant keys and never escapes
+    bool can_unroll_dict(const std::string& dict_name, size_t brace_pos,
+                         std::unordered_set<std::string>& out_keys, bool& len_static) const {
+        out_keys.clear();
+        len_static = true;
+        size_t i = brace_pos;
+        if (i >= toks.size() || toks[i].type != Tok::LBrace) return false;
+        ++i;
+        while (i < toks.size() && toks[i].type != Tok::RBrace) {
+            std::string kid; Val kv;
+            if (!parse_const_dict_key_at(i, kid, kv)) return false;
+            out_keys.insert(kid);
+            if (out_keys.size() > 8) return false;
+            if (i >= toks.size() || toks[i].type != Tok::Colon) return false;
+            ++i;
+            int pd = 0;
+            while (i < toks.size()) {
+                if (toks[i].type == Tok::LParen || toks[i].type == Tok::LBracket || toks[i].type == Tok::LBrace) ++pd;
+                else if (toks[i].type == Tok::RParen || toks[i].type == Tok::RBracket) { if (pd > 0) --pd; }
+                else if (toks[i].type == Tok::RBrace) { if (pd == 0) break; --pd; }
+                else if (toks[i].type == Tok::Comma && pd == 0) { ++i; break; }
+                ++i;
+            }
+        }
+        if (i >= toks.size() || toks[i].type != Tok::RBrace) return false;
+        ++i;
+
+        int block_depth = 0;
+        int cond_depth = 0;
+        for (; i < toks.size(); ++i) {
+            const Token& tk = toks[i];
+            if (tk.type == Tok::Eof) break;
+            if (tk.type == Tok::Def || tk.type == Tok::Class) {
+                if (block_depth == 0 && ctx_stack.size() > 1) break;
+                ++i;
+                while (i < toks.size() && toks[i].type != Tok::Indent && toks[i].type != Tok::Eof) ++i;
+                int d = (i < toks.size() && toks[i].type == Tok::Indent) ? 1 : 0;
+                while (++i < toks.size() && d > 0) {
+                    if (toks[i].type == Tok::Indent) ++d;
+                    else if (toks[i].type == Tok::Dedent) --d;
+                }
+                --i;
+                continue;
+            }
+            if (tk.type == Tok::If || tk.type == Tok::Elif || tk.type == Tok::Else ||
+                tk.type == Tok::While || tk.type == Tok::For || tk.type == Tok::PFor) {
+                ++cond_depth;
+            }
+            if (tk.type == Tok::Indent) ++block_depth;
+            else if (tk.type == Tok::Dedent) {
+                if (block_depth == 0 && ctx_stack.size() > 1) break;
+                if (block_depth > 0) --block_depth;
+                if (cond_depth > 0) --cond_depth;
+            } else if (tk.type == Tok::Ident && tk.text == dict_name) {
+                if (i > 0 && toks[i - 1].type == Tok::Dot) continue;
+                Tok prev_t = (i > 0) ? toks[i - 1].type : Tok::Eof;
+                Tok next_t = (i + 1 < toks.size()) ? toks[i + 1].type : Tok::Eof;
+                // len(d)
+                if (i >= 2 && toks[i - 2].type == Tok::Len && prev_t == Tok::LParen && next_t == Tok::RParen) continue;
+                // <const> in d  or  <const> not in d
+                if (prev_t == Tok::In && next_t != Tok::LBracket) {
+                    size_t kb = (i >= 3 && toks[i - 2].type == Tok::Not) ? (i - 3) : (i - 2);
+                    // Verify simple 1-token const key before `in`
+                    if (toks[kb].type == Tok::IntLit || toks[kb].type == Tok::StrLit ||
+                        toks[kb].type == Tok::FloatLit || toks[kb].type == Tok::True || toks[kb].type == Tok::False) {
+                        continue;
+                    }
+                    return false;
+                }
+                // d[const_key]
+                if (next_t == Tok::LBracket) {
+                    size_t ki = i + 2;
+                    std::string kid; Val kv;
+                    if (!parse_const_dict_key_at(ki, kid, kv)) return false;
+                    if (ki >= toks.size() || toks[ki].type != Tok::RBracket) return false;
+                    if (!out_keys.count(kid)) {
+                        if (cond_depth > 0) len_static = false;
+                        out_keys.insert(kid);
+                        if (out_keys.size() > 8) return false;
+                    }
+                    i = ki;
+                    continue;
+                }
+                // Any other use (return d, foo(d), d = ..., for k in d, d.get, etc.) => fall back to flatmap
+                return false;
+            }
+        }
+        return true;
+    }
+
     Val apply_bias_sub(Val v, int64_t bias) {
         if (bias == 0) return v;
         if (v.is_const) return Val{0, true, v.imm - bias, -1};
@@ -358,9 +551,22 @@ class Compiler {
                 if (nt == Tok::Assign || nt == Tok::PlusAssign || nt == Tok::MinusAssign) {
                     auto it = ctx().var_slots.find(toks[i].text);
                     if (it != ctx().var_slots.end()) ctx().slot_u31[it->second] = false;
+                    ctx().bounded_arr_var.erase(toks[i].text);
                 }
             }
         }
+    }
+
+    bool is_proven_inbounds(Val idx, const std::string& arr_name) const noexcept {
+        if (idx.is_const) {
+            auto it = const_list_lens.find(arr_name);
+            if (it != const_list_lens.end() && idx.imm >= 0 && idx.imm < it->second) return true;
+        }
+        if (!idx.is_const && !last_expr_ident.empty()) {
+            auto it = ctx_stack.back().bounded_arr_var.find(last_expr_ident);
+            if (it != ctx_stack.back().bounded_arr_var.end() && it->second == arr_name) return true;
+        }
+        return false;
     }
 
     int64_t parse_signed_int() {
@@ -516,7 +722,9 @@ class Compiler {
             if (match(Tok::Colon)) {
                 Token ty_tok = advance();
                 if (ty_tok.type == Tok::FloatCast || ty_tok.text == "float") pty = TY_FLOAT;
-                else if (ty_tok.text == "str") pty = TY_STR8;
+                else if (ty_tok.type == Tok::StrCast) pty = TY_STR;
+                else if (ty_tok.text == "dict") pty = TY_DICT;
+                else if (ty_tok.text == "list") pty = TY_LIST;
                 else {
                     int ci = find_class(ty_tok.text);
                     if (ci >= 0) pcls = ci;
@@ -546,7 +754,9 @@ class Compiler {
         if (match(Tok::Arrow)) {
             Token rt = advance();
             if (rt.type == Tok::FloatCast || rt.text == "float") ret_ty = TY_FLOAT;
-            else if (rt.text == "str") ret_ty = TY_STR8;
+            else if (rt.type == Tok::StrCast) ret_ty = TY_STR;
+            else if (rt.text == "dict") ret_ty = TY_DICT;
+            else if (rt.text == "list") ret_ty = TY_LIST;
             else ret_cls = find_class(rt.text);
         }
         match(Tok::Colon);
@@ -617,6 +827,7 @@ class Compiler {
     Val additive(int target_slot = -1, bool target_is_xmm = false);
     Val multiplicative(int target_slot = -1, bool target_is_xmm = false);
     Val unary(int target_slot = -1, bool target_is_xmm = false);
+    Val power(int target_slot = -1, bool target_is_xmm = false);
     Val emit_method_call(Val obj, const std::string& mname, int target_slot);
     Val postfix(int target_slot = -1);
     Val primary(int target_slot = -1, bool target_is_xmm = false);

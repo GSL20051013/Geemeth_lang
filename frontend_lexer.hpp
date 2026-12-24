@@ -13,11 +13,11 @@ enum class Tok : uint8_t {
     Ident, IntLit, FloatLit, StrLit,
     Def, Class, Return, Pass, While, For, PFor, In, Range, If, Elif, Else, Break, Continue,
     True, False, And, Or, Not,
-    Print, Input, IntCast, FloatCast, Len,
+    Print, Input, IntCast, FloatCast, StrCast, Len,
     Assign, PlusAssign, MinusAssign,
-    Plus, Minus, Star, Slash, Percent,
+    Plus, Minus, Star, Pow, Slash, Percent,
     Eq, Ne, Lt, Le, Gt, Ge,
-    Arrow, Colon, Comma, Dot, LParen, RParen, LBracket, RBracket
+    Arrow, Colon, Comma, Dot, LParen, RParen, LBracket, RBracket, LBrace, RBrace
 };
 
 struct Token {
@@ -83,7 +83,7 @@ public:
 
             if (c == '+') { toks.push_back(match('=') ? Token{Tok::PlusAssign, "+=", 0} : Token{Tok::Plus, "+", 0}); continue; }
             if (c == '-') { toks.push_back(match('>') ? Token{Tok::Arrow, "->", 0} : match('=') ? Token{Tok::MinusAssign, "-=", 0} : Token{Tok::Minus, "-", 0}); continue; }
-            if (c == '*') { toks.push_back({Tok::Star, "*", 0}); continue; }
+            if (c == '*') { toks.push_back(match('*') ? Token{Tok::Pow, "**", 0} : Token{Tok::Star, "*", 0}); continue; }
             if (c == '/') { if (match('/')) {} toks.push_back({Tok::Slash, "/", 0}); continue; }
             if (c == '%') { toks.push_back({Tok::Percent, "%", 0}); continue; }
             if (c == ':') { toks.push_back({Tok::Colon, ":", 0}); continue; }
@@ -93,6 +93,8 @@ public:
             if (c == ')') { toks.push_back({Tok::RParen, ")", 0}); continue; }
             if (c == '[') { toks.push_back({Tok::LBracket, "[", 0}); continue; }
             if (c == ']') { toks.push_back({Tok::RBracket, "]", 0}); continue; }
+            if (c == '{') { toks.push_back({Tok::LBrace, "{", 0}); continue; }
+            if (c == '}') { toks.push_back({Tok::RBrace, "}", 0}); continue; }
             if (c == '=') { toks.push_back(match('=') ? Token{Tok::Eq, "==", 0} : Token{Tok::Assign, "=", 0}); continue; }
             if (c == '!') { if (match('=')) toks.push_back({Tok::Ne, "!=", 0}); continue; }
             if (c == '<') { toks.push_back(match('=') ? Token{Tok::Le, "<=", 0} : Token{Tok::Lt, "<", 0}); continue; }
@@ -151,6 +153,7 @@ public:
                 else if (s == "input")    toks.push_back({Tok::Input, s, 0});
                 else if (s == "int")      toks.push_back({Tok::IntCast, s, 0});
                 else if (s == "float")    toks.push_back({Tok::FloatCast, s, 0});
+                else if (s == "str")      toks.push_back({Tok::StrCast, s, 0});
                 else if (s == "len")      toks.push_back({Tok::Len, s, 0});
                 else toks.push_back({Tok::Ident, s, 0});
                 continue;

@@ -165,7 +165,7 @@ inline const StencilEntry STENCIL_TABLE[256] = {
     { S_MOD_NZ_JMP_FAST,        sizeof(S_MOD_NZ_JMP_FAST),        5, { {0, PATCH_REX_B, 0}, {2, PATCH_MODRM_RM, 0}, {3, PATCH_IMM32, 1}, {8, PATCH_IMM32, 2}, {14, PATCH_REL32_JMP, 3} } },
     { S_PTR_ARR_GET,            sizeof(S_PTR_ARR_GET),            7, { {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_REG, 1}, {6, PATCH_DISP32_CTX, 2}, {10, PATCH_REX_R, 3}, {12, PATCH_MODRM_REG, 3}, {17, PATCH_REX_B, 0}, {19, PATCH_MODRM_RM, 0} } },
     { S_PTR_ARR_SET,            sizeof(S_PTR_ARR_SET),            7, { {0, PATCH_REX_B, 3}, {1, PATCH_OP_ADD_REG, 3}, {2, PATCH_REX_R, 0}, {4, PATCH_MODRM_REG, 0}, {8, PATCH_DISP32_CTX, 1}, {12, PATCH_REX_R, 2}, {14, PATCH_MODRM_REG, 2} } },
-    // 98..126: Direct XMM-Register Float Stencils
+    // 98..126
     { S_XMOV_RR,   sizeof(S_XMOV_RR),   4, { {1, PATCH_REX_R, 0}, {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_REG, 0}, {4, PATCH_MODRM_RM, 1} } },
     { S_XADD_RR,   sizeof(S_XADD_RR),   4, { {1, PATCH_REX_R, 0}, {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_REG, 0}, {4, PATCH_MODRM_RM, 1} } },
     { S_XSUB_RR,   sizeof(S_XSUB_RR),   4, { {1, PATCH_REX_R, 0}, {1, PATCH_REX_B, 1}, {4, PATCH_MODRM_REG, 0}, {4, PATCH_MODRM_RM, 1} } },
@@ -194,7 +194,15 @@ inline const StencilEntry STENCIL_TABLE[256] = {
     { S_XSET_LE,   sizeof(S_XSET_LE),   6, { {1, PATCH_REX_R, 1}, {1, PATCH_REX_B, 2}, {4, PATCH_MODRM_REG, 1}, {4, PATCH_MODRM_RM, 2}, {8, PATCH_REX_R, 0}, {11, PATCH_MODRM_REG, 0} } },
     { S_XSET_GT,   sizeof(S_XSET_GT),   6, { {1, PATCH_REX_R, 1}, {1, PATCH_REX_B, 2}, {4, PATCH_MODRM_REG, 1}, {4, PATCH_MODRM_RM, 2}, {8, PATCH_REX_R, 0}, {11, PATCH_MODRM_REG, 0} } },
     { S_XSET_GE,   sizeof(S_XSET_GE),   6, { {1, PATCH_REX_R, 1}, {1, PATCH_REX_B, 2}, {4, PATCH_MODRM_REG, 1}, {4, PATCH_MODRM_RM, 2}, {8, PATCH_REX_R, 0}, {11, PATCH_MODRM_REG, 0} } },
-    { S_XRET_VAL,  sizeof(S_XRET_VAL),  2, { {1, PATCH_REX_R, 0}, {4, PATCH_MODRM_REG, 0} } }
+    { S_XRET_VAL,  sizeof(S_XRET_VAL),  2, { {1, PATCH_REX_R, 0}, {4, PATCH_MODRM_REG, 0} } },
+    // 127..129
+#if defined(_WIN32)
+    { S_CALL_I64_3, sizeof(S_CALL_I64_3), 9, { {8, PATCH_REX_B, 1}, {9, PATCH_OP_ADD_REG, 1}, {10, PATCH_REX_B, 2}, {11, PATCH_OP_ADD_REG, 2}, {12, PATCH_REX_B, 3}, {13, PATCH_OP_ADD_REG, 3}, {20, PATCH_IMM64, 4}, {46, PATCH_REX_B, 0}, {48, PATCH_MODRM_RM, 0} } },
+#else
+    { S_CALL_I64_3, sizeof(S_CALL_I64_3), 9, { {10, PATCH_REX_B, 1}, {11, PATCH_OP_ADD_REG, 1}, {12, PATCH_REX_B, 2}, {13, PATCH_OP_ADD_REG, 2}, {14, PATCH_REX_B, 3}, {15, PATCH_OP_ADD_REG, 3}, {21, PATCH_IMM64, 4}, {41, PATCH_REX_B, 0}, {43, PATCH_MODRM_RM, 0} } },
+#endif
+    { S_ARR_GET_CHK, sizeof(S_ARR_GET_CHK), 6, { {0, PATCH_REX_R, 1}, {2, PATCH_MODRM_REG, 1}, {3, PATCH_REX_R, 2}, {5, PATCH_MODRM_REG, 2}, {20, PATCH_REX_B, 0}, {22, PATCH_MODRM_RM, 0} } },
+    { S_ARR_SET_CHK, sizeof(S_ARR_SET_CHK), 6, { {0, PATCH_REX_B, 2}, {1, PATCH_OP_ADD_REG, 2}, {2, PATCH_REX_R, 0}, {4, PATCH_MODRM_REG, 0}, {5, PATCH_REX_R, 1}, {7, PATCH_MODRM_REG, 1} } }
 };
 
 } // namespace Geemeth
