@@ -1,0 +1,467 @@
+#pragma once
+#include "runtime_engine.hpp"
+#include "frontend_lexer.hpp"
+#include "frontend_types.hpp"
+#include <algorithm>
+#include <bit>
+#include <climits>
+#include <cstring>
+
+namespace Geemeth {
+
+class Compiler {
+    static constexpr uint8_t HW_VAR_REGS[7]  = { 12, 13, 14, 15, 5, 6, 7 }; // R12..R15, RBP, RSI, RDI
+    static constexpr uint8_t HW_TEMP_REGS[4] = { 8, 9, 10, 11 };           // R8..R11
+
+    std::vector<Token> toks;
+    size_t cur{0};
+    std::vector<ClassInfo> classes;
+    std::unordered_map<std::string, size_t> func_ids;
+    std::unordered_map<std::string, int>    func_ret_cls;
+    std::vector<FuncContext> ctx_stack;
+    std::vector<char*> string_arena;
+    ExecutionEngine* engine_ptr{nullptr};
+
+    const Token& peek(size_t off = 0) const noexcept {
+        return (cur + off < toks.size()) ? toks[cur + off] : toks.back();
+    }
+    Token advance() noexcept { return (cur < toks.size()) ? toks[cur++] : toks.back(); }
+    bool match(Tok t) noexcept { if (peek().type == t) { advance(); return true; } return false; }
+    void skip_newlines() { while (match(Tok::Newline)); }
+
+    FuncContext& ctx() noexcept { return ctx_stack.back(); }
+    std::vector<BytecodeLine>& lines() noexcept { return funcs[ctx().fn_id].lines; }
+
+    static constexpr bool is_hw_slot(uint8_t s) noexcept {
+        return (s < 7) || (s >= 128 && s < 132);
+    }
+    static constexpr uint8_t slot_to_hw(uint8_t s) noexcept {
+        if (s < 7) return HW_VAR_REGS[s];
+        return HW_TEMP_REGS[s - 128];
+    }
+
+    int find_class(const std::string& n) const noexcept {
+        for (int i = 0; i < static_cast<int>(classes.size()); ++i) if (classes[i].name == n) return i;
+        return -1;
+    }
+
+    uint8_t get_var(const std::string& name) {
+        auto& m = ctx().var_slots;
+        auto it = m.find(name);
+        if (it != m.end()) return it->second;
+        uint8_t s = ctx().next_var_slot++;
+        m[name] = s;
+        return s;
+    }
+
+    uint8_t alloc_temp() {
+        if (ctx().next_temp_slot >= 190) ctx().next_temp_slot = 128;
+        return ctx().next_temp_slot++;
+    }
+    void reset_temps() noexcept { ctx().next_temp_slot = 128; }
+
+    const char* intern_str(const std::string& s) {
+        char* p = new char[s.size() + 1];
+        std::memcpy(p, s.c_str(), s.size() + 1);
+        string_arena.push_back(p);
+        return p;
+    }
+
+    uint32_t emit(uint8_t op, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0) {
+        uint32_t id = static_cast<uint32_t>(lines().size());
+        BytecodeLine l{};
+        l.line_id = id;
+        l.op_count = 1;
+        l.opcodes[0] = op;
+        l.operands[0] = a0;
+        l.operands[1] = a1;
+        l.operands[2] = a2;
+        l.operands[3] = a3;
+        l.operands[4] = a4;
+        lines().push_back(l);
+        return id;
+    }
+
+    void emit_load_imm_hw(uint8_t hw, int64_t imm) {
+        if (imm >= 0 && imm <= static_cast<int64_t>(UINT32_MAX)) {
+            emit(OP_LOAD_IMM32_R, hw, static_cast<uint64_t>(imm));
+        } else {
+            emit(OP_LOAD_IMM_R, hw, static_cast<uint64_t>(imm));
+        }
+    }
+
+    uint8_t as_hw(Val v, uint8_t fallback_hw) {
+        if (v.is_const) {
+            emit_load_imm_hw(fallback_hw, v.imm);
+            return fallback_hw;
+        }
+        if (is_hw_slot(v.slot)) return slot_to_hw(v.slot);
+        emit(OP_LOAD_MEM, fallback_hw, v.slot);
+        return fallback_hw;
+    }
+
+    uint8_t dst_hw(uint8_t slot, uint8_t fallback_hw = 0) noexcept {
+        return is_hw_slot(slot) ? slot_to_hw(slot) : fallback_hw;
+    }
+
+    void commit_dst(uint8_t slot, uint8_t hw) {
+        if (!is_hw_slot(slot)) emit(OP_STORE_MEM, slot, hw);
+    }
+
+    void store_val_to_slot(uint8_t dst_slot, Val v) {
+        if (v.is_const) {
+            if (is_hw_slot(dst_slot)) {
+                emit_load_imm_hw(slot_to_hw(dst_slot), v.imm);
+            } else {
+                emit_load_imm_hw(0, v.imm);
+                emit(OP_STORE_MEM, dst_slot, 0);
+            }
+            return;
+        }
+        if (v.slot == dst_slot) return;
+        if (is_hw_slot(dst_slot) && is_hw_slot(v.slot)) {
+            emit(OP_MOV_RR, slot_to_hw(dst_slot), slot_to_hw(v.slot));
+        } else {
+            uint8_t s = as_hw(v, 0);
+            if (is_hw_slot(dst_slot)) emit(OP_MOV_RR, slot_to_hw(dst_slot), s);
+            else emit(OP_STORE_MEM, dst_slot, s);
+        }
+    }
+
+    Val apply_bias_sub(Val v, int64_t bias) {
+        if (bias == 0) return v;
+        if (v.is_const) return Val{0, true, v.imm - bias, -1};
+        uint8_t dst = alloc_temp();
+        uint8_t vh = as_hw(v, 0);
+        uint8_t dh = dst_hw(dst, 0);
+        if (dh != vh) emit(OP_MOV_RR, dh, vh);
+        if (-bias >= -128 && -bias <= 127) emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(-bias)));
+        else emit(OP_ADD_RI32, dh, static_cast<uint32_t>(static_cast<int32_t>(-bias)));
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1};
+    }
+
+    Val apply_bias_add(Val v, int64_t bias) {
+        if (bias == 0) return v;
+        if (v.is_const) return Val{0, true, v.imm + bias, -1};
+        uint8_t dst = alloc_temp();
+        uint8_t vh = as_hw(v, 0);
+        uint8_t dh = dst_hw(dst, 0);
+        if (dh != vh) emit(OP_MOV_RR, dh, vh);
+        if (bias >= -128 && bias <= 127) emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(bias)));
+        else emit(OP_ADD_RI32, dh, static_cast<uint32_t>(static_cast<int32_t>(bias)));
+        commit_dst(dst, dh);
+        return Val{dst, false, 0, -1};
+    }
+
+    void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope) {
+        std::unordered_map<std::string, uint64_t> scores;
+        std::vector<bool> indent_is_loop;
+        int loop_depth = 0;
+        bool pending_loop = false;
+        int block_depth = 0;
+
+        for (size_t i = start_idx; i < toks.size(); ++i) {
+            const Token& tk = toks[i];
+            if (tk.type == Tok::Eof) break;
+            if (is_main_scope && (tk.type == Tok::Def || tk.type == Tok::Class) && block_depth == 0) {
+                ++i;
+                while (i < toks.size() && toks[i].type != Tok::Indent && toks[i].type != Tok::Eof) ++i;
+                int d = (i < toks.size() && toks[i].type == Tok::Indent) ? 1 : 0;
+                while (++i < toks.size() && d > 0) {
+                    if (toks[i].type == Tok::Indent) ++d;
+                    else if (toks[i].type == Tok::Dedent) --d;
+                }
+                --i;
+                continue;
+            }
+            if (tk.type == Tok::While || tk.type == Tok::For) pending_loop = true;
+            if (tk.type == Tok::Indent) {
+                ++block_depth;
+                indent_is_loop.push_back(pending_loop);
+                if (pending_loop) ++loop_depth;
+                pending_loop = false;
+            } else if (tk.type == Tok::Dedent) {
+                if (block_depth == 0 && !is_main_scope) break;
+                --block_depth;
+                if (!indent_is_loop.empty()) {
+                    if (indent_is_loop.back()) --loop_depth;
+                    indent_is_loop.pop_back();
+                }
+                if (block_depth == 0 && !is_main_scope) break;
+            } else if (tk.type == Tok::Ident) {
+                if (i + 1 < toks.size() && toks[i + 1].type == Tok::LParen) continue;
+                if (i > 0 && toks[i - 1].type == Tok::Dot) continue;
+                uint64_t w = 1ULL << std::min(loop_depth * 3, 18);
+                scores[tk.text] += w;
+            }
+        }
+
+        std::vector<std::pair<uint64_t, std::string>> ranked;
+        ranked.reserve(scores.size());
+        for (const auto& [name, sc] : scores) {
+            if (!fctx.var_slots.count(name)) ranked.push_back({sc, name});
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+        for (const auto& [sc, name] : ranked) {
+            fctx.var_slots[name] = fctx.next_var_slot++;
+        }
+    }
+
+    int64_t parse_signed_int() {
+        bool neg = match(Tok::Minus);
+        int64_t v = advance().val;
+        return neg ? -v : v;
+    }
+
+    void parse_struct_spec(uint8_t& elem_bits, int64_t& bias, uint8_t& arr_len) {
+        elem_bits = 64; bias = 0; arr_len = 0;
+        Token t = advance();
+        if (t.type == Tok::Ident && t.text == "list") {
+            match(Tok::LBracket);
+            uint8_t dummy_len = 0;
+            parse_struct_spec(elem_bits, bias, dummy_len);
+            match(Tok::Comma);
+            advance(); // 'len'
+            match(Tok::Colon);
+            arr_len = static_cast<uint8_t>(advance().val);
+            match(Tok::RBracket);
+            return;
+        }
+        if (t.type == Tok::Ident && t.text == "bool") {
+            elem_bits = 1; return;
+        }
+        if (t.type == Tok::IntCast || (t.type == Tok::Ident && t.text == "int")) {
+            if (match(Tok::LBracket)) {
+                int64_t mn = 0, mx = 0;
+                while (peek().type != Tok::RBracket && peek().type != Tok::Eof) {
+                    std::string key = advance().text;
+                    match(Tok::Colon);
+                    int64_t val = parse_signed_int();
+                    if (key == "min") mn = val;
+                    else if (key == "max") mx = val;
+                    match(Tok::Comma);
+                }
+                match(Tok::RBracket);
+                uint64_t span = static_cast<uint64_t>(mx - mn) + 1ULL;
+                elem_bits = static_cast<uint8_t>(std::bit_width(span > 1 ? span - 1 : 1));
+                bias = mn;
+            }
+        }
+    }
+
+    void compile_struct(int cls_idx) {
+        advance(); // 'def'
+        advance(); // '__struct__'
+        match(Tok::LParen);
+        while (peek().type != Tok::RParen && peek().type != Tok::Eof) advance();
+        match(Tok::RParen);
+        match(Tok::Colon);
+        skip_newlines();
+        if (!match(Tok::Indent)) return;
+
+        ClassInfo& ci = classes[cls_idx];
+        while (peek().type != Tok::Dedent && peek().type != Tok::Eof) {
+            if (peek().type == Tok::Newline) { advance(); continue; }
+            if (match(Tok::Pass)) { skip_newlines(); continue; }
+
+            advance(); // 'self'
+            match(Tok::Dot);
+            std::string fname = advance().text;
+            match(Tok::Colon);
+
+            uint8_t ebits = 64, arr_len = 0;
+            int64_t bias = 0;
+            parse_struct_spec(ebits, bias, arr_len);
+
+            uint16_t needed_bits = (arr_len > 0) ? static_cast<uint16_t>(ebits * arr_len) : ebits;
+            if (needed_bits <= 64) {
+                if (ci.cur_pack_slot < 0 || ci.next_pack_bit + needed_bits > 64) {
+                    ci.cur_pack_slot = ci.total_slots++;
+                    ci.next_pack_bit = 0;
+                }
+                ClassField f{};
+                f.name     = fname;
+                f.kind     = (arr_len > 0) ? FLD_PBIT_ARR : FLD_BIT;
+                f.slot_off = static_cast<uint8_t>(ci.cur_pack_slot);
+                f.bit_pos  = ci.next_pack_bit;
+                f.bit_cnt  = ebits;
+                f.arr_len  = arr_len;
+                f.bias     = bias;
+                ci.fields.push_back(std::move(f));
+                ci.next_pack_bit += static_cast<uint8_t>(needed_bits);
+                ci.total_struct_bits += needed_bits;
+            } else {
+                ClassField f{};
+                f.name     = fname;
+                f.kind     = (arr_len > 0) ? FLD_ARR : FLD_WORD;
+                f.slot_off = ci.total_slots;
+                f.arr_len  = arr_len;
+                f.bias     = bias;
+                ci.total_slots += (arr_len > 0 ? arr_len : 1);
+                ci.fields.push_back(std::move(f));
+            }
+            skip_newlines();
+        }
+        match(Tok::Dedent);
+    }
+
+    const ClassField& get_or_add_field(int cls_idx, const std::string& fname) {
+        ClassInfo& ci = classes[cls_idx];
+        int fi = ci.find_field(fname);
+        if (fi >= 0) return ci.fields[fi];
+        ClassField f{};
+        f.name = fname;
+        f.kind = FLD_WORD;
+        f.slot_off = ci.total_slots++;
+        ci.fields.push_back(std::move(f));
+        return ci.fields.back();
+    }
+
+    void compile_class() {
+        advance(); // 'class'
+        std::string cname = advance().text;
+        if (match(Tok::LParen)) match(Tok::RParen);
+        match(Tok::Colon);
+        int cls_idx = static_cast<int>(classes.size());
+        classes.push_back(ClassInfo{cname});
+        skip_newlines();
+        if (match(Tok::Indent)) {
+            while (peek().type != Tok::Dedent && peek().type != Tok::Eof) {
+                if (peek().type == Tok::Newline) { advance(); continue; }
+                if (peek().type == Tok::Def) {
+                    if (peek(1).text == "__struct__") compile_struct(cls_idx);
+                    else compile_def(cls_idx);
+                } else {
+                    advance();
+                }
+            }
+            match(Tok::Dedent);
+        }
+    }
+
+    void compile_def(int owner_cls) {
+        advance(); // 'def'
+        std::string fname = advance().text;
+        size_t fid = funcs.size();
+        funcs.emplace_back();
+
+        FuncContext fctx;
+        fctx.fn_id = fid;
+        fctx.self_cls = owner_cls;
+
+        match(Tok::LParen);
+        uint8_t pcount = 0;
+        while (peek().type != Tok::RParen && peek().type != Tok::Eof) {
+            std::string pname = advance().text;
+            int pcls = (pcount == 0 && owner_cls >= 0) ? owner_cls : -1;
+            if (match(Tok::Colon)) {
+                Token ty_tok = advance();
+                int ci = find_class(ty_tok.text);
+                if (ci >= 0) pcls = ci;
+                if (match(Tok::LBracket)) {
+                    int d = 1;
+                    while (d > 0 && peek().type != Tok::Eof) {
+                        if (peek().type == Tok::LBracket) ++d;
+                        else if (peek().type == Tok::RBracket) --d;
+                        advance();
+                    }
+                }
+            }
+            uint8_t s = fctx.next_var_slot++;
+            fctx.var_slots[pname] = s;
+            if (pcls >= 0) fctx.var_cls[pname] = pcls;
+            ++pcount;
+            match(Tok::Comma);
+        }
+        match(Tok::RParen);
+
+        int ret_cls = -1;
+        if (match(Tok::Arrow)) {
+            Token rt = advance();
+            ret_cls = find_class(rt.text);
+        }
+        match(Tok::Colon);
+        skip_newlines();
+
+        if (owner_cls >= 0) classes[owner_cls].methods.push_back({fname, fid, ret_cls});
+        else { func_ids[fname] = fid; func_ret_cls[fname] = ret_cls; }
+
+        pre_allocate_hot_vars(fctx, cur, false);
+        ctx_stack.push_back(std::move(fctx));
+        for (uint8_t p = 0; p < pcount && p < 7; ++p) {
+            emit(OP_LOAD_MEM, HW_VAR_REGS[p], p);
+        }
+        compile_block();
+        emit(OP_RET_VOID);
+        ctx_stack.pop_back();
+    }
+
+    void emit_field_set_const(uint8_t ptr_hw, const ClassField& fld, Val val) {
+        Val bv = apply_bias_sub(val, fld.bias);
+        uint8_t vh = as_hw(bv, 1);
+        if (fld.kind == FLD_BIT) {
+            uint64_t mask = (fld.bit_cnt >= 64) ? ~0ULL : ((1ULL << fld.bit_cnt) - 1ULL);
+            emit(OP_SET_BIT_CONST, ptr_hw, fld.slot_off, fld.bit_pos, mask, vh);
+        } else {
+            emit(OP_STORE_PTR_OFF, ptr_hw, fld.slot_off, vh);
+        }
+    }
+
+    void compile_block() {
+        skip_newlines();
+        if (!match(Tok::Indent)) {
+            statement();
+            return;
+        }
+        while (peek().type != Tok::Dedent && peek().type != Tok::Eof) {
+            if (peek().type == Tok::Newline) { advance(); continue; }
+            statement();
+            skip_newlines();
+        }
+        match(Tok::Dedent);
+    }
+
+    // Implemented in frontend_stmt.hpp
+    void statement();
+    void parse_list_literal_consts(std::vector<int64_t>& out);
+    void patch_jump_target(uint32_t line_idx, uint32_t target_line);
+    uint32_t compile_cond_jump(bool jump_if_true, uint32_t target_line);
+
+    // Implemented in frontend_expr.hpp
+    Val expr(int target_slot = -1);
+    Val logic_or(int target_slot = -1);
+    Val logic_and(int target_slot = -1);
+    Val logic_not(int target_slot = -1);
+    Val comparison(int target_slot = -1);
+    Val additive(int target_slot = -1);
+    Val multiplicative(int target_slot = -1);
+    Val unary(int target_slot = -1);
+    Val emit_method_call(Val obj, const std::string& mname, int target_slot);
+    Val postfix(int target_slot = -1);
+    Val primary(int target_slot = -1);
+
+public:
+    std::vector<FunctionUnit> funcs;
+
+    explicit Compiler(std::vector<Token> tokens) : toks(std::move(tokens)) {
+        funcs.emplace_back();
+        ctx_stack.push_back(FuncContext{0});
+    }
+    ~Compiler() { for (char* p : string_arena) delete[] p; }
+
+    void compile(ExecutionEngine& engine) {
+        engine_ptr = &engine;
+        pre_allocate_hot_vars(ctx_stack[0], 0, true);
+        skip_newlines();
+        while (peek().type != Tok::Eof) {
+            statement();
+            skip_newlines();
+        }
+        emit(OP_RET_VOID);
+    }
+};
+
+} // namespace Geemeth
