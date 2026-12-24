@@ -21,7 +21,7 @@ namespace Geemeth {
 class WorkerPool {
     std::vector<std::thread>          threads;
     std::vector<std::vector<int64_t>> thread_stacks;
-    std::vector<int64_t>              per_thread_reds; // 32 slots per thread (256-byte stride)
+    std::vector<int64_t>              per_thread_reds;
 
     std::mutex              mtx;
     std::condition_variable cv;
@@ -145,7 +145,7 @@ public:
         job_num_reds   = num_reds;
         job_float_mask = float_mask;
         size_t n_all   = threads.size() + 1;
-        job_grain      = std::clamp<int64_t>(total / static_cast<int64_t>(n_all * 16), 256, 8192);
+        job_grain      = std::clamp<int64_t>(total / static_cast<int64_t>(n_all * 32), 256, 65536);
         job_next.store(start, std::memory_order_relaxed);
         workers_done.store(0, std::memory_order_relaxed);
 
@@ -218,9 +218,9 @@ public:
         line_offsets.assign(program.size() + 1, 0);
         pending_jumps.clear();
 
-        // Inspect minimal K (0..7 callee-saved var regs) and whether function makes calls
         uint8_t k = 0;
         bool has_calls = false;
+        bool uses_xmm  = false;
         size_t body_size = 0;
 
         for (const auto& line : program) {
@@ -232,6 +232,10 @@ public:
                 if (op == OP_CALL || op == OP_INPUT_I64 || op == OP_PRINT_I64 ||
                     op == OP_PRINT_STR || op == OP_CALL_VOID || op == OP_CALL_I64_1 || op == OP_CALL_I64_2) {
                     has_calls = true;
+                }
+                if (op >= OP_XMOV_RR) {
+                    uses_xmm = true;
+                    continue;
                 }
                 for (int r = 0; r < st.reloc_count; ++r) {
                     const auto& reloc = st.relocs[r];
@@ -252,16 +256,18 @@ public:
             }
         }
 
-        const FixedStencil& pro = PROLOGUE_TABLE[has_calls ? 1 : 0][k];
-        const FixedStencil& epi = EPILOGUE_TABLE[has_calls ? 1 : 0][k];
-        size_t total_size = pro.length + body_size + epi.length + 8;
+        const uint8_t* pro_bytes = uses_xmm ? S_PROLOGUE_XMM : PROLOGUE_TABLE[has_calls ? 1 : 0][k].bytes;
+        size_t         pro_len   = uses_xmm ? sizeof(S_PROLOGUE_XMM) : PROLOGUE_TABLE[has_calls ? 1 : 0][k].length;
+        const uint8_t* epi_bytes = uses_xmm ? S_EPILOGUE_XMM : EPILOGUE_TABLE[has_calls ? 1 : 0][k].bytes;
+        size_t         epi_len   = uses_xmm ? sizeof(S_EPILOGUE_XMM) : EPILOGUE_TABLE[has_calls ? 1 : 0][k].length;
 
+        size_t total_size = pro_len + body_size + epi_len + 8;
         size_t arena_off = arena.allocate(total_size);
         uint8_t* write_head = arena.rw_ptr + arena_off;
         size_t write_offset = 0;
 
-        std::memcpy(write_head + write_offset, pro.bytes, pro.length);
-        write_offset += pro.length;
+        std::memcpy(write_head + write_offset, pro_bytes, pro_len);
+        write_offset += pro_len;
 
         for (size_t l_idx = 0; l_idx < program.size(); ++l_idx) {
             line_offsets[l_idx] = write_offset;
@@ -316,17 +322,18 @@ public:
                     pending_jumps.push_back({ write_offset + 4, program.size() });
                 } else if (op == OP_RET_VOID) {
                     pending_jumps.push_back({ write_offset + 3, program.size() });
+                } else if (op == OP_XRET_VAL) {
+                    pending_jumps.push_back({ write_offset + 6, program.size() });
                 }
                 operand_cursor += st.reloc_count;
                 write_offset += st.length;
             }
         }
 
-        // Fallback xor eax, eax placed BEFORE the shared epilogue target so OP_RET_VAL preserves RAX
         write_head[write_offset++] = 0x31;
         write_head[write_offset++] = 0xC0;
         line_offsets[program.size()] = write_offset;
-        std::memcpy(write_head + write_offset, epi.bytes, epi.length);
+        std::memcpy(write_head + write_offset, epi_bytes, epi_len);
 
         for (const auto& jmp : pending_jumps) {
             size_t target_off = line_offsets[jmp.target_line];
@@ -359,7 +366,6 @@ public:
             });
         }
 
-        // Start running main immediately as soon as funcs[0] is patched (do not wait for remaining functions)
         JITFunc entry = fn_table[0].load(std::memory_order_acquire);
         while (!entry) {
             cpu_pause();

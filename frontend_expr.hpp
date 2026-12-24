@@ -3,34 +3,36 @@
 
 namespace Geemeth {
 
-inline Val Compiler::expr(int target_slot) { return logic_or(target_slot); }
+inline Val Compiler::expr(int target_slot, bool target_is_xmm) {
+    return logic_or(target_slot, target_is_xmm);
+}
 
-inline Val Compiler::logic_or(int target_slot) {
-    Val lhs = logic_and(target_slot);
+inline Val Compiler::logic_or(int target_slot, bool target_is_xmm) {
+    Val lhs = logic_and(target_slot, target_is_xmm);
     while (match(Tok::Or)) {
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         store_val_to_slot(dst, lhs);
         uint8_t dh = as_hw(Val{dst, false, 0}, 0);
         uint32_t jt = emit(lhs.type == TY_FLOAT ? OP_FTEST_JNZ : OP_TEST_JNZ, dh, 0);
-        Val rhs = logic_and(dst);
+        Val rhs = logic_and(dst, false);
         store_val_to_slot(dst, rhs);
         patch_jump_target(jt, static_cast<uint32_t>(lines().size()));
-        lhs = Val{dst, false, 0, -1, rhs.type, lhs.u31 && rhs.u31};
+        lhs = Val{dst, false, 0, -1, rhs.type, lhs.u31 && rhs.u31, false};
     }
     return lhs;
 }
 
-inline Val Compiler::logic_and(int target_slot) {
-    Val lhs = logic_not(target_slot);
+inline Val Compiler::logic_and(int target_slot, bool target_is_xmm) {
+    Val lhs = logic_not(target_is_xmm ? -1 : target_slot);
     while (match(Tok::And)) {
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         store_val_to_slot(dst, lhs);
         uint8_t dh = as_hw(Val{dst, false, 0}, 0);
         uint32_t jf = emit(lhs.type == TY_FLOAT ? OP_FTEST_JZ : OP_TEST_JZ, dh, 0);
         Val rhs = logic_not(dst);
         store_val_to_slot(dst, rhs);
         patch_jump_target(jf, static_cast<uint32_t>(lines().size()));
-        lhs = Val{dst, false, 0, -1, rhs.type, lhs.u31 && rhs.u31};
+        lhs = Val{dst, false, 0, -1, rhs.type, lhs.u31 && rhs.u31, false};
     }
     return lhs;
 }
@@ -53,35 +55,32 @@ inline Val Compiler::logic_not(int target_slot) {
 }
 
 inline Val Compiler::comparison(int target_slot) {
-    Val lhs = additive(target_slot);
+    bool pass_xmm = false;
+    Val lhs = additive(target_slot, pass_xmm);
     Tok op = peek().type;
     if (op == Tok::Eq || op == Tok::Ne || op == Tok::Lt ||
         op == Tok::Le || op == Tok::Gt || op == Tok::Ge) {
         advance();
-        Val rhs = additive(-1);
+        Val rhs = additive(-1, false);
 
         if (lhs.type == TY_FLOAT || rhs.type == TY_FLOAT) {
-            lhs = promote_to_float(lhs);
-            rhs = promote_to_float(rhs);
             if (lhs.is_const && rhs.is_const) {
-                double a = std::bit_cast<double>(lhs.imm);
-                double b = std::bit_cast<double>(rhs.imm);
+                double a = (lhs.type == TY_FLOAT) ? std::bit_cast<double>(lhs.imm) : static_cast<double>(lhs.imm);
+                double b = (rhs.type == TY_FLOAT) ? std::bit_cast<double>(rhs.imm) : static_cast<double>(rhs.imm);
                 bool r = (op == Tok::Eq) ? (a == b) : (op == Tok::Ne) ? (a != b) :
                          (op == Tok::Lt) ? (a < b)  : (op == Tok::Le) ? (a <= b) :
                          (op == Tok::Gt) ? (a > b)  : (a >= b);
                 return Val{0, true, r ? 1 : 0, -1, TY_INT, true};
             }
             uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t lh = as_hw(lhs, 1);
-            uint8_t rh = as_hw(rhs, 2);
             uint8_t dh = dst_hw(dst, 0);
-            if (!rhs.is_const && dh == rh) dh = 0;
-            uint8_t sop = (op == Tok::Eq) ? OP_FSET_EQ : (op == Tok::Ne) ? OP_FSET_NE :
-                          (op == Tok::Lt) ? OP_FSET_LT : (op == Tok::Le) ? OP_FSET_LE :
-                          (op == Tok::Gt) ? OP_FSET_GT : OP_FSET_GE;
-            emit(sop, dh, lh, rh);
-            if (is_hw_slot(dst) && dh != slot_to_hw(dst)) emit(OP_MOV_RR, slot_to_hw(dst), dh);
-            else commit_dst(dst, dh);
+            uint8_t lx = as_xmm(lhs, 0);
+            uint8_t rx = as_xmm(rhs, 1);
+            uint8_t sop = (op == Tok::Eq) ? OP_XSET_EQ : (op == Tok::Ne) ? OP_XSET_NE :
+                          (op == Tok::Lt) ? OP_XSET_LT : (op == Tok::Le) ? OP_XSET_LE :
+                          (op == Tok::Gt) ? OP_XSET_GT : OP_XSET_GE;
+            emit(sop, dh, lx, rx);
+            commit_dst(dst, dh);
             return Val{dst, false, 0, -1, TY_INT, true};
         }
 
@@ -107,12 +106,12 @@ inline Val Compiler::comparison(int target_slot) {
     return lhs;
 }
 
-inline Val Compiler::additive(int target_slot) {
+inline Val Compiler::additive(int target_slot, bool target_is_xmm) {
     bool has_op = (peek(1).type == Tok::Plus || peek(1).type == Tok::Minus);
-    Val lhs = multiplicative(has_op ? -1 : target_slot);
+    Val lhs = multiplicative(has_op ? -1 : target_slot, has_op ? false : target_is_xmm);
     while (peek().type == Tok::Plus || peek().type == Tok::Minus) {
         Tok op = advance().type;
-        Val rhs = multiplicative(-1);
+        Val rhs = multiplicative(-1, false);
         bool more = (peek().type == Tok::Plus || peek().type == Tok::Minus);
 
         if (op == Tok::Plus && lhs.type == TY_STR8 && rhs.type == TY_STR8) {
@@ -121,7 +120,7 @@ inline Val Compiler::additive(int target_slot) {
                 lhs = Val{0, true, static_cast<int64_t>(r), -1, TY_STR8, false};
                 continue;
             }
-            uint8_t dst = (!more && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t dst = (!more && !target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
             uint8_t lh = as_hw(lhs, 1);
             uint8_t rh = as_hw(rhs, 2);
             uint8_t dh = dst_hw(dst, 0);
@@ -132,22 +131,31 @@ inline Val Compiler::additive(int target_slot) {
         }
 
         if (lhs.type == TY_FLOAT || rhs.type == TY_FLOAT) {
-            lhs = promote_to_float(lhs);
-            rhs = promote_to_float(rhs);
             if (lhs.is_const && rhs.is_const) {
-                double a = std::bit_cast<double>(lhs.imm);
-                double b = std::bit_cast<double>(rhs.imm);
+                double a = (lhs.type == TY_FLOAT) ? std::bit_cast<double>(lhs.imm) : static_cast<double>(lhs.imm);
+                double b = (rhs.type == TY_FLOAT) ? std::bit_cast<double>(rhs.imm) : static_cast<double>(rhs.imm);
                 double r = (op == Tok::Plus) ? (a + b) : (a - b);
-                lhs = Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false};
+                lhs = Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false, false};
                 continue;
             }
-            uint8_t dst = (!more && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t lh = as_hw(lhs, 1);
-            uint8_t rh = as_hw(rhs, 2);
-            uint8_t dh = dst_hw(dst, 0);
-            emit(op == Tok::Plus ? OP_FADD_RR : OP_FSUB_RR, dh, lh, rh);
-            commit_dst(dst, dh);
-            lhs = Val{dst, false, 0, -1, TY_FLOAT, false};
+            uint8_t dx = (!more && target_is_xmm && target_slot >= 3 && target_slot <= 15)
+                         ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+            uint8_t lx = as_xmm(lhs, 0);
+            uint8_t rx = as_xmm(rhs, 1);
+            uint8_t xop = (op == Tok::Plus) ? OP_XADD_RR : OP_XSUB_RR;
+            if (dx == lx) {
+                emit(xop, dx, rx);
+            } else if (dx == rx && op == Tok::Plus) {
+                emit(OP_XADD_RR, dx, lx);
+            } else if (dx == rx) {
+                emit(OP_XMOV_RR, 2, lx);
+                emit(OP_XSUB_RR, 2, rx);
+                emit(OP_XMOV_RR, dx, 2);
+            } else {
+                emit(OP_XMOV_RR, dx, lx);
+                emit(xop, dx, rx);
+            }
+            lhs = Val{dx, false, 0, -1, TY_FLOAT, false, true};
             continue;
         }
 
@@ -156,7 +164,7 @@ inline Val Compiler::additive(int target_slot) {
             lhs = Val{0, true, r, -1, TY_INT, (r >= 0 && r <= 0x7FFFFFFFLL)};
             continue;
         }
-        uint8_t dst = (!more && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!more && !target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         if (rhs.is_const && rhs.imm >= -128 && rhs.imm <= 127) {
             int8_t d = static_cast<int8_t>(op == Tok::Plus ? rhs.imm : -rhs.imm);
             uint8_t lh = as_hw(lhs, 0);
@@ -169,13 +177,9 @@ inline Val Compiler::additive(int target_slot) {
             uint8_t rh = as_hw(rhs, 1);
             uint8_t dh = dst_hw(dst, 0);
             if (op == Tok::Plus) {
-                if (dh == lh) {
-                    emit(OP_ADD_RR, dh, rh);
-                } else if (dh == rh) {
-                    emit(OP_ADD_RR, dh, lh);
-                } else {
-                    emit(OP_ADD3_RR, dh, lh, rh); // 1-cycle 3-address lea
-                }
+                if (dh == lh) emit(OP_ADD_RR, dh, rh);
+                else if (dh == rh) emit(OP_ADD_RR, dh, lh);
+                else emit(OP_ADD3_RR, dh, lh, rh);
                 commit_dst(dst, dh);
             } else {
                 bool aliased = (!rhs.is_const && dh == rh);
@@ -191,31 +195,40 @@ inline Val Compiler::additive(int target_slot) {
     return lhs;
 }
 
-inline Val Compiler::multiplicative(int target_slot) {
+inline Val Compiler::multiplicative(int target_slot, bool target_is_xmm) {
     bool has_op = (peek(1).type == Tok::Star || peek(1).type == Tok::Slash || peek(1).type == Tok::Percent);
-    Val lhs = unary(has_op ? -1 : target_slot);
+    Val lhs = unary(has_op ? -1 : target_slot, has_op ? false : target_is_xmm);
     while (peek().type == Tok::Star || peek().type == Tok::Slash || peek().type == Tok::Percent) {
         Tok op = advance().type;
-        Val rhs = unary(-1);
+        Val rhs = unary(-1, false);
         bool more = (peek().type == Tok::Star || peek().type == Tok::Slash || peek().type == Tok::Percent);
 
         if ((lhs.type == TY_FLOAT || rhs.type == TY_FLOAT) && (op == Tok::Star || op == Tok::Slash)) {
-            lhs = promote_to_float(lhs);
-            rhs = promote_to_float(rhs);
             if (lhs.is_const && rhs.is_const) {
-                double a = std::bit_cast<double>(lhs.imm);
-                double b = std::bit_cast<double>(rhs.imm);
+                double a = (lhs.type == TY_FLOAT) ? std::bit_cast<double>(lhs.imm) : static_cast<double>(lhs.imm);
+                double b = (rhs.type == TY_FLOAT) ? std::bit_cast<double>(rhs.imm) : static_cast<double>(rhs.imm);
                 double r = (op == Tok::Star) ? (a * b) : (a / b);
-                lhs = Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false};
+                lhs = Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false, false};
                 continue;
             }
-            uint8_t dst = (!more && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t lh = as_hw(lhs, 1);
-            uint8_t rh = as_hw(rhs, 2);
-            uint8_t dh = dst_hw(dst, 0);
-            emit(op == Tok::Star ? OP_FMUL_RR : OP_FDIV_RR, dh, lh, rh);
-            commit_dst(dst, dh);
-            lhs = Val{dst, false, 0, -1, TY_FLOAT, false};
+            uint8_t dx = (!more && target_is_xmm && target_slot >= 3 && target_slot <= 15)
+                         ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+            uint8_t lx = as_xmm(lhs, 0);
+            uint8_t rx = as_xmm(rhs, 1);
+            uint8_t xop = (op == Tok::Star) ? OP_XMUL_RR : OP_XDIV_RR;
+            if (dx == lx) {
+                emit(xop, dx, rx);
+            } else if (dx == rx && op == Tok::Star) {
+                emit(OP_XMUL_RR, dx, lx);
+            } else if (dx == rx) {
+                emit(OP_XMOV_RR, 2, lx);
+                emit(OP_XDIV_RR, 2, rx);
+                emit(OP_XMOV_RR, dx, 2);
+            } else {
+                emit(OP_XMOV_RR, dx, lx);
+                emit(xop, dx, rx);
+            }
+            lhs = Val{dx, false, 0, -1, TY_FLOAT, false, true};
             continue;
         }
 
@@ -230,7 +243,7 @@ inline Val Compiler::multiplicative(int target_slot) {
         }
 
         bool res_u31 = false;
-        uint8_t dst = (!more && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!more && !target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         if (op == Tok::Star) {
             if (rhs.is_const && rhs.imm >= INT32_MIN && rhs.imm <= INT32_MAX) {
                 uint8_t lh = as_hw(lhs, 0);
@@ -296,33 +309,32 @@ inline Val Compiler::multiplicative(int target_slot) {
     return lhs;
 }
 
-inline Val Compiler::unary(int target_slot) {
+inline Val Compiler::unary(int target_slot, bool target_is_xmm) {
     if (match(Tok::Minus)) {
-        Val inner = unary(-1);
+        Val inner = unary(-1, false);
         if (inner.type == TY_FLOAT) {
             if (inner.is_const) {
                 double d = -std::bit_cast<double>(inner.imm);
-                return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT, false};
+                return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT, false, false};
             }
-            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t ih = as_hw(inner, 1);
-            uint8_t dh = dst_hw(dst, 0);
-            emit(OP_FNEG_R, dh, ih);
-            commit_dst(dst, dh);
-            return Val{dst, false, 0, -1, TY_FLOAT, false};
+            uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15)
+                         ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+            uint8_t ix = as_xmm(inner, 1);
+            emit(OP_XNEG_R, dx, ix);
+            return Val{dx, false, 0, -1, TY_FLOAT, false, true};
         }
         if (inner.is_const) {
             int64_t r = -inner.imm;
             return Val{0, true, r, -1, TY_INT, (r >= 0 && r <= 0x7FFFFFFFLL)};
         }
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         uint8_t ih = as_hw(inner, 1);
         uint8_t dh = dst_hw(dst, 0);
         emit(OP_NEG_R, dh, ih);
         commit_dst(dst, dh);
         return Val{dst, false, 0, -1, TY_INT, false};
     }
-    return postfix(target_slot);
+    return postfix(target_is_xmm ? -1 : target_slot);
 }
 
 inline Val Compiler::emit_method_call(Val obj, const std::string& mname, int target_slot) {
@@ -342,8 +354,13 @@ inline Val Compiler::emit_method_call(Val obj, const std::string& mname, int tar
     uint8_t oh = as_hw(obj, 0);
     emit(OP_STORE_MEM, FRAME_ADV, oh);
     for (size_t i = 0; i < args.size(); ++i) {
-        uint8_t ah = as_hw(args[i], 0);
-        emit(OP_STORE_MEM, FRAME_ADV + 1 + i, ah);
+        if (args[i].type == TY_FLOAT) {
+            uint8_t ax = as_xmm(args[i], 0);
+            emit(OP_XSTORE_MEM, FRAME_ADV + 1 + i, ax);
+        } else {
+            uint8_t ah = as_hw(args[i], 0);
+            emit(OP_STORE_MEM, FRAME_ADV + 1 + i, ah);
+        }
     }
 
     uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
@@ -351,13 +368,18 @@ inline Val Compiler::emit_method_call(Val obj, const std::string& mname, int tar
         uint8_t dh = dst_hw(dst, 0);
         uint64_t fn_slot_addr = engine_ptr->ensure_fn_slot(m.func_id);
         emit(OP_CALL, FRAME_ADV, fn_slot_addr, dh);
+        if (m.ret_type == TY_FLOAT) {
+            uint8_t dx = alloc_xtemp();
+            emit(OP_GP2X, dx, dh);
+            return Val{dx, false, 0, m.ret_cls, TY_FLOAT, false, true};
+        }
         commit_dst(dst, dh);
     }
     return Val{dst, false, 0, m.ret_cls, m.ret_type, false};
 }
 
 inline Val Compiler::postfix(int target_slot) {
-    Val cur_v = primary(target_slot);
+    Val cur_v = primary(target_slot, false);
     while (peek().type == Tok::Dot || peek().type == Tok::LBracket) {
         if (match(Tok::Dot)) {
             std::string member = advance().text;
@@ -391,7 +413,7 @@ inline Val Compiler::postfix(int target_slot) {
                         if (fld.slot_off) emit(OP_ADD_RI32, bh, static_cast<uint32_t>(fld.slot_off * 8));
                         uint8_t ih = as_hw(idx, 1);
                         emit(OP_ARR_GET, dh, bh, ih);
-                    } else { // FLD_WORD: fused obj.field[idx]
+                    } else {
                         uint8_t ih = as_hw(idx, 1);
                         emit(OP_PTR_ARR_GET, dh, ph, fld.slot_off, ih);
                     }
@@ -411,8 +433,14 @@ inline Val Compiler::postfix(int target_slot) {
                     } else {
                         emit(OP_LOAD_PTR_OFF, dh, ph, fld.slot_off);
                     }
-                    commit_dst(dst, dh);
-                    cur_v = apply_bias_add(Val{dst, false, 0, -1}, fld.bias, fld.val_type);
+                    if (fld.val_type == TY_FLOAT) {
+                        uint8_t dx = alloc_xtemp();
+                        emit(OP_GP2X, dx, dh);
+                        cur_v = Val{dx, false, 0, -1, TY_FLOAT, false, true};
+                    } else {
+                        commit_dst(dst, dh);
+                        cur_v = apply_bias_add(Val{dst, false, 0, -1}, fld.bias, fld.val_type);
+                    }
                 }
             }
         } else if (match(Tok::LBracket)) {
@@ -447,14 +475,14 @@ inline Val Compiler::postfix(int target_slot) {
     return cur_v;
 }
 
-inline Val Compiler::primary(int target_slot) {
+inline Val Compiler::primary(int target_slot, bool target_is_xmm) {
     if (match(Tok::True))  return Val{0, true, 1, -1, TY_INT, true};
     if (match(Tok::False)) return Val{0, true, 0, -1, TY_INT, true};
     if (peek().type == Tok::IntLit) {
         int64_t v = advance().val;
         return Val{0, true, v, -1, TY_INT, (v >= 0 && v <= 0x7FFFFFFFLL)};
     }
-    if (peek().type == Tok::FloatLit) return Val{0, true, advance().val, -1, TY_FLOAT, false};
+    if (peek().type == Tok::FloatLit) return Val{0, true, advance().val, -1, TY_FLOAT, false, false};
 
     if (peek().type == Tok::StrLit) {
         std::string s = advance().text;
@@ -470,7 +498,7 @@ inline Val Compiler::primary(int target_slot) {
             match(Tok::Comma);
         }
         match(Tok::RBracket);
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         uint8_t dh = dst_hw(dst, 0);
         if (match(Tok::Star) && elems.size() == 1) {
             Val count_v = unary();
@@ -501,14 +529,14 @@ inline Val Compiler::primary(int target_slot) {
             if (arg.is_const) {
                 return Val{0, true, gsl_bridge_len_str8(static_cast<uint64_t>(arg.imm)), -1, TY_INT, true};
             }
-            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
             uint8_t ah = as_hw(arg, 1);
             uint8_t dh = dst_hw(dst, 0);
             emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(&gsl_bridge_len_str8));
             commit_dst(dst, dh);
             return Val{dst, false, 0, -1, TY_INT, true};
         }
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         uint8_t ah = as_hw(arg, 1);
         uint8_t dh = dst_hw(dst, 0);
         emit(OP_LEN_ARR, dh, ah);
@@ -526,23 +554,23 @@ inline Val Compiler::primary(int target_slot) {
             }
             match(Tok::RParen);
             match(Tok::RParen);
-            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
             uint8_t dh = dst_hw(dst, 0);
             emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(&gsl_bridge_input), dh);
             commit_dst(dst, dh);
             return Val{dst, false, 0, -1, TY_INT, false};
         }
-        Val inner = expr(target_slot);
+        Val inner = expr(target_is_xmm ? -1 : target_slot, false);
         match(Tok::RParen);
         if (inner.type == TY_FLOAT) {
             if (inner.is_const) {
                 int64_t iv = static_cast<int64_t>(std::bit_cast<double>(inner.imm));
                 return Val{0, true, iv, -1, TY_INT, (iv >= 0 && iv <= 0x7FFFFFFFLL)};
             }
-            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t ih = as_hw(inner, 1);
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t ix = as_xmm(inner, 0);
             uint8_t dh = dst_hw(dst, 0);
-            emit(OP_F2I_R, dh, ih);
+            emit(OP_XF2I_R, dh, ix);
             commit_dst(dst, dh);
             return Val{dst, false, 0, -1, TY_INT, false};
         }
@@ -560,13 +588,14 @@ inline Val Compiler::primary(int target_slot) {
             }
             match(Tok::RParen);
             match(Tok::RParen);
-            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-            uint8_t dh = dst_hw(dst, 0);
+            uint8_t tmp = alloc_temp();
+            uint8_t dh = dst_hw(tmp, 0);
             emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(&gsl_bridge_input_f64), dh);
-            commit_dst(dst, dh);
-            return Val{dst, false, 0, -1, TY_FLOAT, false};
+            uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+            emit(OP_GP2X, dx, dh);
+            return Val{dx, false, 0, -1, TY_FLOAT, false, true};
         }
-        Val inner = expr(target_slot);
+        Val inner = expr(target_slot, target_is_xmm);
         match(Tok::RParen);
         return promote_to_float(inner);
     }
@@ -578,7 +607,7 @@ inline Val Compiler::primary(int target_slot) {
             emit(OP_PRINT_STR, reinterpret_cast<uint64_t>(sp), reinterpret_cast<uint64_t>(&gsl_bridge_print_str));
         }
         match(Tok::RParen);
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+        uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
         uint8_t dh = dst_hw(dst, 0);
         emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(&gsl_bridge_input), dh);
         commit_dst(dst, dh);
@@ -599,14 +628,12 @@ inline Val Compiler::primary(int target_slot) {
                 Val fx = promote_to_float(args[0]);
                 if (fx.is_const) {
                     double r = std::sqrt(std::bit_cast<double>(fx.imm));
-                    return Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false};
+                    return Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false, false};
                 }
-                uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-                uint8_t ah = as_hw(fx, 1);
-                uint8_t dh = dst_hw(dst, 0);
-                emit(OP_FSQRT_R, dh, ah);
-                commit_dst(dst, dh);
-                return Val{dst, false, 0, -1, TY_FLOAT, false};
+                uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+                uint8_t ax = as_xmm(fx, 0);
+                emit(OP_XSQRT_R, dx, ax);
+                return Val{dx, false, 0, -1, TY_FLOAT, false, true};
             }
 
             if (name == "pow" && args.size() == 2) {
@@ -614,15 +641,16 @@ inline Val Compiler::primary(int target_slot) {
                 Val fb = promote_to_float(args[1]);
                 if (fa.is_const && fb.is_const) {
                     double r = std::pow(std::bit_cast<double>(fa.imm), std::bit_cast<double>(fb.imm));
-                    return Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false};
+                    return Val{0, true, std::bit_cast<int64_t>(r), -1, TY_FLOAT, false, false};
                 }
-                uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+                uint8_t tmp = alloc_temp();
+                uint8_t dh = dst_hw(tmp, 0);
                 uint8_t ah = as_hw(fa, 1);
                 uint8_t bh = as_hw(fb, 2);
-                uint8_t dh = dst_hw(dst, 0);
                 emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(&gsl_bridge_pow_f64));
-                commit_dst(dst, dh);
-                return Val{dst, false, 0, -1, TY_FLOAT, false};
+                uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+                emit(OP_GP2X, dx, dh);
+                return Val{dx, false, 0, -1, TY_FLOAT, false, true};
             }
 
             int ci = find_class(name);
@@ -631,7 +659,7 @@ inline Val Compiler::primary(int target_slot) {
                 uint8_t slots_needed = std::max<uint8_t>(1, classes[ci].total_slots);
                 ctx().next_obj_slot += slots_needed;
 
-                uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+                uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
                 uint8_t dh = dst_hw(dst, 0);
                 emit(OP_LEA_FRAME, dh, obj_base);
                 commit_dst(dst, dh);
@@ -642,8 +670,13 @@ inline Val Compiler::primary(int target_slot) {
                     uint8_t oh = as_hw(Val{dst, false, 0, ci}, 0);
                     emit(OP_STORE_MEM, FRAME_ADV, oh);
                     for (size_t i = 0; i < args.size(); ++i) {
-                        uint8_t ah = as_hw(args[i], 0);
-                        emit(OP_STORE_MEM, FRAME_ADV + 1 + i, ah);
+                        if (args[i].type == TY_FLOAT) {
+                            uint8_t ax = as_xmm(args[i], 0);
+                            emit(OP_XSTORE_MEM, FRAME_ADV + 1 + i, ax);
+                        } else {
+                            uint8_t ah = as_hw(args[i], 0);
+                            emit(OP_STORE_MEM, FRAME_ADV + 1 + i, ah);
+                        }
                     }
                     uint8_t dummy = alloc_temp();
                     uint8_t dmy_hw = dst_hw(dummy, 0);
@@ -655,10 +688,15 @@ inline Val Compiler::primary(int target_slot) {
 
             static constexpr uint64_t FRAME_ADV = 192;
             for (size_t i = 0; i < args.size(); ++i) {
-                uint8_t ah = as_hw(args[i], 0);
-                emit(OP_STORE_MEM, FRAME_ADV + i, ah);
+                if (args[i].type == TY_FLOAT) {
+                    uint8_t ax = as_xmm(args[i], 0);
+                    emit(OP_XSTORE_MEM, FRAME_ADV + i, ax);
+                } else {
+                    uint8_t ah = as_hw(args[i], 0);
+                    emit(OP_STORE_MEM, FRAME_ADV + i, ah);
+                }
             }
-            uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+            uint8_t dst = (!target_is_xmm && target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
             auto it = func_ids.find(name);
             int rcls = func_ret_cls.count(name) ? func_ret_cls[name] : -1;
             ValType rty = func_ret_type.count(name) ? func_ret_type[name] : TY_INT;
@@ -666,18 +704,27 @@ inline Val Compiler::primary(int target_slot) {
                 uint8_t dh = dst_hw(dst, 0);
                 uint64_t fn_slot_addr = engine_ptr->ensure_fn_slot(it->second);
                 emit(OP_CALL, FRAME_ADV, fn_slot_addr, dh);
+                if (rty == TY_FLOAT) {
+                    uint8_t dx = (target_is_xmm && target_slot >= 3 && target_slot <= 15) ? static_cast<uint8_t>(target_slot) : alloc_xtemp();
+                    emit(OP_GP2X, dx, dh);
+                    return Val{dx, false, 0, rcls, TY_FLOAT, false, true};
+                }
                 commit_dst(dst, dh);
             }
             return Val{dst, false, 0, rcls, rty, false};
         }
+        ValType vty = ctx().var_types.count(name) ? ctx().var_types[name] : TY_INT;
+        if (vty == TY_FLOAT) {
+            auto [xs, is_xr] = get_xmm_var(name);
+            return Val{xs, false, 0, -1, TY_FLOAT, false, is_xr};
+        }
         uint8_t vs = get_var(name);
         int vcls = ctx().var_cls.count(name) ? ctx().var_cls[name] : -1;
-        ValType vty = ctx().var_types.count(name) ? ctx().var_types[name] : TY_INT;
-        return Val{vs, false, 0, vcls, vty, ctx().slot_u31[vs]};
+        return Val{vs, false, 0, vcls, vty, ctx().slot_u31[vs], false};
     }
 
     if (match(Tok::LParen)) {
-        Val r = expr(target_slot);
+        Val r = expr(target_slot, target_is_xmm);
         match(Tok::RParen);
         return r;
     }

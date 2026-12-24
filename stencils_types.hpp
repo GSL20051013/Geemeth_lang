@@ -18,9 +18,9 @@ enum PatchKind : uint8_t {
     PATCH_IMM64,
     PATCH_DISP32_CTX,
     PATCH_REL32_JMP,
-    PATCH_META_BYTE0,     // val & 0xFF (bbit)
-    PATCH_META_BYTE1,     // (val >> 8) & 0xFF (ebits)
-    PATCH_META_DISP32_HI  // ((val >> 16) & 0xFFFF) * 8 (word_off * 8)
+    PATCH_META_BYTE0,
+    PATCH_META_BYTE1,
+    PATCH_META_DISP32_HI
 };
 
 struct PatchReloc {
@@ -106,7 +106,7 @@ enum Opcode : uint8_t {
     OP_CALL_I64_2,
     OP_RET_VAL,
     OP_RET_VOID,
-    // 65..88: Float (f64) & ShortString (str8)
+    // 65..88: Legacy GP-Float & ShortString (str8)
     OP_FADD_RR,
     OP_FSUB_RR,
     OP_FMUL_RR,
@@ -140,7 +140,37 @@ enum Opcode : uint8_t {
     OP_MOD_Z_JMP_FAST,
     OP_MOD_NZ_JMP_FAST,
     OP_PTR_ARR_GET,
-    OP_PTR_ARR_SET
+    OP_PTR_ARR_SET,
+    // 98..126: Direct XMM-Register Float Stencils (Zero GP<->XMM Roundtrips)
+    OP_XMOV_RR,
+    OP_XADD_RR,
+    OP_XSUB_RR,
+    OP_XMUL_RR,
+    OP_XDIV_RR,
+    OP_XNEG_R,
+    OP_XSQRT_R,
+    OP_XLOAD_IMM,
+    OP_XLOAD_MEM,
+    OP_XSTORE_MEM,
+    OP_XI2F_R,
+    OP_XF2I_R,
+    OP_X2GP,
+    OP_GP2X,
+    OP_XCMP_JE,
+    OP_XCMP_JNE,
+    OP_XCMP_JB,
+    OP_XCMP_JBE,
+    OP_XCMP_JA,
+    OP_XCMP_JAE,
+    OP_XTEST_JZ,
+    OP_XTEST_JNZ,
+    OP_XSET_EQ,
+    OP_XSET_NE,
+    OP_XSET_LT,
+    OP_XSET_LE,
+    OP_XSET_GT,
+    OP_XSET_GE,
+    OP_XRET_VAL
 };
 
 } // namespace Geemeth

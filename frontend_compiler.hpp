@@ -83,11 +83,44 @@ class Compiler {
         return s;
     }
 
+    // Returns either hardware XMM register (6..15) or spilled frame slot (if >10 float vars)
+    std::pair<uint8_t, bool> get_xmm_var(const std::string& name) {
+        auto& xm = ctx().xmm_var_slots;
+        auto it = xm.find(name);
+        if (it != xm.end()) {
+            uint8_t s = it->second;
+            return { s, (s >= 6 && s <= 15) };
+        }
+        if (ctx().next_xmm_reg <= 15) {
+            uint8_t xr = ctx().next_xmm_reg++;
+            xm[name] = xr;
+            return { xr, true };
+        }
+        uint8_t mem_s = alloc_slot_from(ctx());
+        if (mem_s < 16) {
+            // Ensure spilled XMM slot index doesn't collide with 6..15 XMM tag
+            uint8_t tmp_s = ctx().min_spill_slot < 16 ? 16 : ctx().min_spill_slot;
+            if (ctx().next_var_slot < tmp_s) ctx().next_var_slot = tmp_s;
+            mem_s = ctx().next_var_slot++;
+        }
+        xm[name] = mem_s;
+        return { mem_s, false };
+    }
+
     uint8_t alloc_temp() {
         if (ctx().next_temp_slot >= 190) ctx().next_temp_slot = 128;
         return ctx().next_temp_slot++;
     }
-    void reset_temps() noexcept { ctx().next_temp_slot = 128; }
+
+    uint8_t alloc_xtemp() {
+        if (ctx().next_xmm_temp <= 5) return ctx().next_xmm_temp++;
+        return 3; // wrap xmm3..xmm5
+    }
+
+    void reset_temps() noexcept {
+        ctx().next_temp_slot = 128;
+        ctx().next_xmm_temp  = 3;
+    }
 
     const char* intern_str(const std::string& s) {
         char* p = new char[s.size() + 1];
@@ -124,9 +157,29 @@ class Compiler {
             emit_load_imm_hw(fallback_hw, v.imm);
             return fallback_hw;
         }
+        if (v.type == TY_FLOAT && v.is_xmm) {
+            emit(OP_X2GP, fallback_hw, v.slot);
+            return fallback_hw;
+        }
         if (is_hw_slot(v.slot)) return slot_to_hw(v.slot);
         emit(OP_LOAD_MEM, fallback_hw, v.slot);
         return fallback_hw;
+    }
+
+    uint8_t as_xmm(Val v, uint8_t scratch_xmm) {
+        if (v.is_const) {
+            int64_t imm = (v.type == TY_FLOAT) ? v.imm : std::bit_cast<int64_t>(static_cast<double>(v.imm));
+            emit(OP_XLOAD_IMM, scratch_xmm, static_cast<uint64_t>(imm));
+            return scratch_xmm;
+        }
+        if (v.type != TY_FLOAT) {
+            uint8_t gh = as_hw(v, 0);
+            emit(OP_XI2F_R, scratch_xmm, gh);
+            return scratch_xmm;
+        }
+        if (v.is_xmm) return v.slot;
+        emit(OP_XLOAD_MEM, scratch_xmm, v.slot);
+        return scratch_xmm;
     }
 
     uint8_t dst_hw(uint8_t slot, uint8_t fallback_hw = 0) noexcept {
@@ -147,6 +200,12 @@ class Compiler {
             }
             return;
         }
+        if (v.type == TY_FLOAT && v.is_xmm) {
+            uint8_t gh = as_hw(v, 0);
+            if (is_hw_slot(dst_slot)) emit(OP_MOV_RR, slot_to_hw(dst_slot), gh);
+            else emit(OP_STORE_MEM, dst_slot, gh);
+            return;
+        }
         if (v.slot == dst_slot) return;
         if (is_hw_slot(dst_slot) && is_hw_slot(v.slot)) {
             emit(OP_MOV_RR, slot_to_hw(dst_slot), slot_to_hw(v.slot));
@@ -157,18 +216,39 @@ class Compiler {
         }
     }
 
+    void store_xmm_val(uint8_t dst_slot, bool dst_is_xmm, Val v) {
+        if (dst_is_xmm) {
+            if (v.is_const) {
+                int64_t imm = (v.type == TY_FLOAT) ? v.imm : std::bit_cast<int64_t>(static_cast<double>(v.imm));
+                emit(OP_XLOAD_IMM, dst_slot, static_cast<uint64_t>(imm));
+                return;
+            }
+            if (v.type != TY_FLOAT) {
+                uint8_t gh = as_hw(v, 0);
+                emit(OP_XI2F_R, dst_slot, gh);
+                return;
+            }
+            if (v.is_xmm) {
+                if (v.slot != dst_slot) emit(OP_XMOV_RR, dst_slot, v.slot);
+            } else {
+                emit(OP_XLOAD_MEM, dst_slot, v.slot);
+            }
+        } else {
+            uint8_t xh = as_xmm(v, 0);
+            emit(OP_XSTORE_MEM, dst_slot, xh);
+        }
+    }
+
     Val promote_to_float(Val v) {
         if (v.type == TY_FLOAT) return v;
         if (v.is_const) {
             double d = static_cast<double>(v.imm);
-            return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT, false};
+            return Val{0, true, std::bit_cast<int64_t>(d), -1, TY_FLOAT, false, false};
         }
-        uint8_t dst = alloc_temp();
-        uint8_t vh = as_hw(v, 1);
-        uint8_t dh = dst_hw(dst, 0);
-        emit(OP_I2F_R, dh, vh);
-        commit_dst(dst, dh);
-        return Val{dst, false, 0, -1, TY_FLOAT, false};
+        uint8_t xr = alloc_xtemp();
+        uint8_t vh = as_hw(v, 0);
+        emit(OP_XI2F_R, xr, vh);
+        return Val{xr, false, 0, -1, TY_FLOAT, false, true};
     }
 
     Val apply_bias_sub(Val v, int64_t bias) {
@@ -197,7 +277,7 @@ class Compiler {
         return Val{dst, false, 0, -1, ty};
     }
 
-    void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope, bool single_block_only = false) {
+    void pre_allocate_hot_vars(FuncContext& fctx, size_t start_idx, bool is_main_scope) {
         std::unordered_map<std::string, uint64_t> scores;
         std::vector<bool> indent_is_loop;
         int loop_depth = 0;
@@ -232,8 +312,6 @@ class Compiler {
                     indent_is_loop.pop_back();
                 }
                 if (block_depth == 0 && !is_main_scope) break;
-            } else if (single_block_only && block_depth == 0 && tk.type == Tok::Newline) {
-                break;
             } else if (tk.type == Tok::Ident) {
                 if (i + 1 < toks.size() && toks[i + 1].type == Tok::LParen) continue;
                 if (i > 0 && toks[i - 1].type == Tok::Dot) continue;
@@ -328,8 +406,8 @@ class Compiler {
     }
 
     void compile_struct(int cls_idx) {
-        advance(); // 'def'
-        advance(); // '__struct__'
+        advance();
+        advance();
         match(Tok::LParen);
         while (peek().type != Tok::RParen && peek().type != Tok::Eof) advance();
         match(Tok::RParen);
@@ -342,7 +420,7 @@ class Compiler {
             if (peek().type == Tok::Newline) { advance(); continue; }
             if (match(Tok::Pass)) { skip_newlines(); continue; }
 
-            advance(); // 'self'
+            advance();
             match(Tok::Dot);
             std::string fname = advance().text;
             match(Tok::Colon);
@@ -396,7 +474,7 @@ class Compiler {
     }
 
     void compile_class() {
-        advance(); // 'class'
+        advance();
         std::string cname = advance().text;
         if (match(Tok::LParen)) match(Tok::RParen);
         match(Tok::Colon);
@@ -418,7 +496,7 @@ class Compiler {
     }
 
     void compile_def(int owner_cls) {
-        advance(); // 'def'
+        advance();
         std::string fname = advance().text;
         size_t fid = funcs.size();
         funcs.emplace_back();
@@ -429,6 +507,7 @@ class Compiler {
         fctx.self_cls = owner_cls;
 
         match(Tok::LParen);
+        std::vector<std::pair<std::string, ValType>> params;
         uint8_t pcount = 0;
         while (peek().type != Tok::RParen && peek().type != Tok::Eof) {
             std::string pname = advance().text;
@@ -453,8 +532,10 @@ class Compiler {
             }
             uint8_t s = alloc_slot_from(fctx);
             fctx.var_slots[pname] = s;
+            fctx.var_defined.insert(pname);
             fctx.var_types[pname] = pty;
             if (pcls >= 0) fctx.var_cls[pname] = pcls;
+            params.push_back({pname, pty});
             ++pcount;
             match(Tok::Comma);
         }
@@ -477,7 +558,13 @@ class Compiler {
         pre_allocate_hot_vars(fctx, cur, false);
         ctx_stack.push_back(std::move(fctx));
         for (uint8_t p = 0; p < pcount && p < 7; ++p) {
-            emit(OP_LOAD_MEM, HW_VAR_REGS[p], p);
+            if (params[p].second == TY_FLOAT) {
+                auto [xs, is_xr] = get_xmm_var(params[p].first);
+                if (is_xr) emit(OP_XLOAD_MEM, xs, p);
+                else { emit(OP_XLOAD_MEM, 0, p); emit(OP_XSTORE_MEM, xs, 0); }
+            } else {
+                emit(OP_LOAD_MEM, HW_VAR_REGS[p], p);
+            }
         }
         compile_block();
         emit(OP_RET_VOID);
@@ -510,7 +597,6 @@ class Compiler {
         match(Tok::Dedent);
     }
 
-    // Implemented in frontend_stmt.hpp
     bool analyze_for_parallel(size_t body_pos, const std::string& loop_var, bool explicit_pfor,
                               std::vector<std::string>& captures, std::vector<std::string>& reductions,
                               size_t& body_end_out) const;
@@ -523,18 +609,17 @@ class Compiler {
     void patch_jump_target(uint32_t line_idx, uint32_t target_line);
     uint32_t compile_cond_jump(bool jump_if_true, uint32_t target_line);
 
-    // Implemented in frontend_expr.hpp
-    Val expr(int target_slot = -1);
-    Val logic_or(int target_slot = -1);
-    Val logic_and(int target_slot = -1);
+    Val expr(int target_slot = -1, bool target_is_xmm = false);
+    Val logic_or(int target_slot = -1, bool target_is_xmm = false);
+    Val logic_and(int target_slot = -1, bool target_is_xmm = false);
     Val logic_not(int target_slot = -1);
     Val comparison(int target_slot = -1);
-    Val additive(int target_slot = -1);
-    Val multiplicative(int target_slot = -1);
-    Val unary(int target_slot = -1);
+    Val additive(int target_slot = -1, bool target_is_xmm = false);
+    Val multiplicative(int target_slot = -1, bool target_is_xmm = false);
+    Val unary(int target_slot = -1, bool target_is_xmm = false);
     Val emit_method_call(Val obj, const std::string& mname, int target_slot);
     Val postfix(int target_slot = -1);
-    Val primary(int target_slot = -1);
+    Val primary(int target_slot = -1, bool target_is_xmm = false);
 
 public:
     std::vector<FunctionUnit> funcs;
