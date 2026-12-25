@@ -160,20 +160,32 @@ inline Val build_from_vals(IrEmitter& E, std::vector<Val> elems, int ts = -1, bo
     return res;
 }
 
-inline Val get_item(IrEmitter& E, Val lst, std::string_view lst_name, Val idx, int ts = -1) {
+inline Val get_item(IrEmitter& E, Val lst, std::string_view lst_name, Val idx, int ts = -1, bool tx = false) {
     bool in_b = !lst_name.empty() && E.is_inbounds(idx, lst_name);
     ValType ety = (!lst_name.empty() && E.S.ctx().list_elem_types.count(lst_name)) ? E.S.ctx().list_elem_types.at(lst_name) : TY_INT;
     int ecls    = (!lst_name.empty() && E.S.ctx().list_elem_cls.count(lst_name))   ? E.S.ctx().list_elem_cls.at(lst_name)   : -1;
-    uint8_t dst = (ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(), dh = E.dst_hw(dst, 0);
+    if (ety == TY_FLOAT && in_b) {
+        uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : E.alloc_xtemp();
+        E.emit(OP_XARR_GET, dx, E.as_hw(lst, 0), E.as_hw(idx, 1));
+        return Val{dx, false, 0, -1, TY_FLOAT, false, true};
+    }
+    uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(), dh = E.dst_hw(dst, 0);
     E.emit(in_b ? OP_ARR_GET : OP_ARR_GET_CHK, dh, E.as_hw(lst, 0), E.as_hw(idx, 1));
-    if (ety == TY_FLOAT) { uint8_t dx = E.alloc_xtemp(); E.emit(OP_GP2X, dx, dh); return Val{dx, false, 0, -1, TY_FLOAT, false, true}; }
+    if (ety == TY_FLOAT) {
+        uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : E.alloc_xtemp();
+        E.emit(OP_GP2X, dx, dh); return Val{dx, false, 0, -1, TY_FLOAT, false, true};
+    }
     E.commit_dst(dst, dh); return Val{dst, false, 0, ecls, ety};
 }
 
 inline void set_item(IrEmitter& E, uint8_t arr_slot, std::string_view name, Val idx, Val rhs, bool is_aug = false, bool is_sub = false) {
     bool in_b = E.is_inbounds(idx, name);
     if (!is_aug) {
-        E.emit(in_b ? OP_ARR_SET : OP_ARR_SET_CHK, E.as_hw(Val{arr_slot, false, 0}, 0), E.as_hw(idx, 1), E.as_hw(rhs, 2));
+        if (rhs.type == TY_FLOAT && in_b) {
+            E.emit(OP_XARR_SET, E.as_hw(Val{arr_slot, false, 0}, 0), E.as_hw(idx, 1), E.as_xmm(rhs, 2));
+        } else {
+            E.emit(in_b ? OP_ARR_SET : OP_ARR_SET_CHK, E.as_hw(Val{arr_slot, false, 0}, 0), E.as_hw(idx, 1), E.as_hw(rhs, 2));
+        }
         return;
     }
     uint8_t cur_v = E.alloc_temp(), ch = E.dst_hw(cur_v, 2);

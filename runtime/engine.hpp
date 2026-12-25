@@ -60,14 +60,20 @@ public:
         pending_jumps.clear(); oob_stubs.clear(); div0_stubs.clear();
 
         uint8_t k = 0;
-        bool has_calls = false, uses_xmm = false;
+        bool has_calls = false, has_c_calls = false, uses_xmm = false;
         size_t body_size = 0, num_chk = 0, num_div = 0;
 
         for (const auto& line : program) {
             for (int i = 0; i < line.op_count; ++i) {
-                const StencilEntry& st = STENCIL_TABLE[line.opcodes[i]];
+                uint8_t op = line.opcodes[i];
+                const StencilEntry& st = STENCIL_TABLE[op];
                 body_size += st.length;
-                if (st.flags & SF_CALLS) has_calls = true;
+                if (st.flags & SF_CALLS) {
+                    has_calls = true;
+                    if (op != OP_CALL && op != OP_CALL_R1 && op != OP_CALL_SELF_R1 && op != OP_CALL_SELF_R1_0) {
+                        has_c_calls = true;
+                    }
+                }
                 if (st.flags & (SF_OOB_GET | SF_OOB_SET)) ++num_chk;
                 if (st.flags & SF_DIV0_CHK) ++num_div;
                 if (st.flags & SF_XMM) { uses_xmm = true; continue; }
@@ -84,11 +90,12 @@ public:
             }
         }
 
-        const uint8_t* pro_b = uses_xmm ? S_PROLOGUE_XMM : PROLOGUE_TABLE[has_calls ? 1 : 0][k].bytes;
-        size_t         pro_l = uses_xmm ? sizeof(S_PROLOGUE_XMM) : PROLOGUE_TABLE[has_calls ? 1 : 0][k].length;
-        const uint8_t* epi_b = uses_xmm ? S_EPILOGUE_XMM : EPILOGUE_TABLE[has_calls ? 1 : 0][k].bytes;
-        size_t         epi_l = uses_xmm ? sizeof(S_EPILOGUE_XMM) : EPILOGUE_TABLE[has_calls ? 1 : 0][k].length;
-
+        // Pure-JIT functions with even k (1,3,5,7 pushes incl. rbx) are already 16-byte aligned with 0 sub rsp
+        bool need_stack_pro = has_c_calls || (has_calls && (k & 1));
+        const uint8_t* pro_b = uses_xmm ? S_PROLOGUE_XMM : PROLOGUE_TABLE[need_stack_pro ? 1 : 0][k].bytes;
+        size_t         pro_l = uses_xmm ? sizeof(S_PROLOGUE_XMM) : PROLOGUE_TABLE[need_stack_pro ? 1 : 0][k].length;
+        const uint8_t* epi_b = uses_xmm ? S_EPILOGUE_XMM : EPILOGUE_TABLE[need_stack_pro ? 1 : 0][k].bytes;
+        size_t         epi_l = uses_xmm ? sizeof(S_EPILOGUE_XMM) : EPILOGUE_TABLE[need_stack_pro ? 1 : 0][k].length;
         size_t arena_off = arena.allocate(pro_l + body_size + epi_l + 8 + num_chk * 64 + num_div * 48);
         uint8_t* wh = arena.rw_ptr + arena_off;
         size_t wo = 0;
@@ -122,6 +129,11 @@ public:
                     case PATCH_META_BYTE1:     ps[0] = static_cast<uint8_t>((val >> 8) & 0xFF); break;
                     case PATCH_META_DISP32_HI: { int32_t d = static_cast<int32_t>((val >> 16) & 0xFFFF) * 8; std::memcpy(ps, &d, 4); break; }
                     case PATCH_REL32_JMP:      pending_jumps.push_back({ wo + rel.code_offset, static_cast<size_t>(val) }); break;
+                    case PATCH_SELF_REL32: {
+                        int32_t r32 = -static_cast<int32_t>(wo + rel.code_offset + 4);
+                        std::memcpy(ps, &r32, 4);
+                        break;
+                    }
                     default: break;
                     }
                 }

@@ -43,6 +43,10 @@ struct FuncContext {
     std::array<bool, 192> slot_u31{};
     uint8_t next_var_slot{0}, min_spill_slot{7}, next_xmm_reg{6}, next_xmm_temp{3}, next_obj_slot{64}, next_temp_slot{128};
     bool in_pfor_worker{false};
+    int16_t tail_acc_slot{-1};
+    uint32_t tail_loop_line{0};
+    std::string tail_fn_name;
+    std::vector<std::string> tail_param_names;
     std::vector<uint8_t> free_var_slots;
     std::vector<uint32_t> break_stack, continue_stack;
 };
@@ -69,9 +73,9 @@ struct CompilerState {
     BumpSlabArena lex_arena;
     ExecutionEngine* engine_ptr{nullptr};
     std::string last_len_ident, last_expr_ident;
+    bool next_call_no_live_temps{false};
     std::vector<FunctionUnit> funcs;
 
-    // Decoupled callbacks wired by frontend/compiler.hpp
     Val      (*cb_expr)(CompilerState&, int, bool){nullptr};
     uint32_t (*cb_cond_jump)(CompilerState&, bool, uint32_t){nullptr};
     void     (*cb_block)(CompilerState&){nullptr};
@@ -79,8 +83,8 @@ struct CompilerState {
     Val      (*cb_call_fid)(CompilerState&, size_t, const std::vector<Val>&, const std::vector<std::pair<std::string, Val>>&, int, bool, int, ValType){nullptr};
     Val      (*cb_promote_str)(CompilerState&, Val){nullptr};
     Val      (*cb_method)(CompilerState&, Val, std::string_view, std::string_view, int){nullptr};
-    int64_t (*cb_dict_to_str)(int64_t){nullptr};
-    int64_t (*cb_list_to_str)(int64_t){nullptr};
+    int64_t  (*cb_dict_to_str)(int64_t){nullptr};
+    int64_t  (*cb_list_to_str)(int64_t){nullptr};
 
     ~CompilerState() { for (char* p : string_arena) delete[] p; for (int64_t* mf : module_frames) delete[] mf; }
     GSL_INLINE const Token& peek(size_t off = 0) const noexcept { return (cur + off < toks.size()) ? toks[cur + off] : toks.back(); }
@@ -206,7 +210,6 @@ struct IrEmitter {
         return Val{xr, false, 0, -1, TY_FLOAT, false, true};
     }
 
-    // Unified, register-safe C-bridge code generators (eliminates boilerplate & RBX clobbers)
     template <typename Fn>
     Val call_c0(Fn fn, ValType rty, int target_slot = -1, bool u31 = false) {
         uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();

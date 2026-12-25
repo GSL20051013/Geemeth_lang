@@ -53,18 +53,165 @@ class Compiler {
                 if (bound[i] && (*pp)[i].type == TY_FLOAT && fa[i].type != TY_FLOAT) fa[i] = E.promote_float(fa[i]);
             }
         }
-        for (size_t i = 0; i < fa.size(); ++i) {
+        bool use_r1 = (pp && !pp->empty() && (*pp)[0].type != TY_FLOAT && !fa.empty() && S.engine_ptr);
+        for (size_t i = use_r1 ? 1 : 0; i < fa.size(); ++i) {
             if (fa[i].type == TY_FLOAT) E.emit(OP_XSTORE_MEM, FADV + i, E.as_xmm(fa[i], 0));
             else E.emit(OP_STORE_MEM, FADV + i, E.as_hw(fa[i], 0));
         }
         uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp();
         if (S.engine_ptr) {
             uint8_t dh = E.dst_hw(dst, 0);
-            E.emit(OP_CALL, FADV, S.engine_ptr->ensure_fn_slot(fid), dh);
-            if (rty == TY_FLOAT) { uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : E.alloc_xtemp(); E.emit(OP_GP2X, dx, dh); return Val{dx,false,0,rcls,TY_FLOAT,false,true}; }
+            uint64_t fslot = S.engine_ptr->ensure_fn_slot(fid);
+            if (use_r1 && fa.size() == 1 && fid == S.ctx().fn_id && rty != TY_FLOAT) {
+                uint8_t op_self = S.next_call_no_live_temps ? OP_CALL_SELF_R1_0 : OP_CALL_SELF_R1;
+                E.emit(op_self, FADV, 0, dh, E.as_hw(fa[0], 2));
+            } else if (use_r1) {
+                E.emit(OP_CALL_R1, FADV, fslot, dh, E.as_hw(fa[0], 2));
+            } else {
+                E.emit(OP_CALL, FADV, fslot, dh);
+            }
+            if (rty == TY_FLOAT) {
+                uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : E.alloc_xtemp();
+                E.emit(OP_GP2X, dx, dh);
+                return Val{dx, false, 0, rcls, TY_FLOAT, false, true};
+            }
             E.commit_dst(dst, dh);
         }
         return Val{dst, false, 0, rcls, rty};
+    }
+
+    void try_inline_self_ir(size_t fid) {
+        auto& lines = S.funcs[fid].lines;
+        if (lines.size() < 4 || lines.size() > 32) return;
+
+        int max_var_idx = -1;
+        size_t call_pos = SIZE_MAX;
+        for (size_t li = 0; li < lines.size(); ++li) {
+            uint8_t op = lines[li].opcodes[0];
+            const StencilEntry& st = STENCIL_TABLE[op];
+            if (st.flags & SF_XMM) return;
+            if (op == OP_LOAD_MEM || op == OP_STORE_MEM || op == OP_ADD_MEM_I8 || op == OP_LEA_FRAME) return;
+            if (op == OP_CALL_SELF_R1_0 && call_pos == SIZE_MAX) call_pos = li;
+            for (int r = 0; r < st.reloc_count; ++r) {
+                const auto& rel = st.relocs[r];
+                if (rel.kind >= PATCH_REX_R && rel.kind <= PATCH_OP_ADD_REG) {
+                    uint64_t reg = lines[li].operands[rel.operand_idx];
+                    for (int vi = 0; vi < 7; ++vi) {
+                        if (reg == CompilerState::HW_VAR_REGS[vi] && vi > max_var_idx) max_var_idx = vi;
+                    }
+                }
+            }
+        }
+        if (call_pos == SIZE_MAX || max_var_idx < 0) return;
+        int shift = max_var_idx + 1;
+        if (shift + max_var_idx >= 7) return; // ensure enough unused callee-saved regs (R12..RDI)
+
+        // Snapshot original IR (excluding trailing OP_RET_VOID)
+        size_t orig_len = (lines.back().opcodes[0] == OP_RET_VOID) ? (lines.size() - 1) : lines.size();
+        if (call_pos >= orig_len) return;
+        std::vector<BytecodeLine> orig(lines.begin(), lines.begin() + orig_len);
+
+        uint64_t dh_dst  = orig[call_pos].operands[2];
+        uint64_t hw_arg0 = orig[call_pos].operands[3];
+
+        auto remap_var_reg = [&](uint64_t reg) noexcept -> uint64_t {
+            for (int vi = 0; vi <= max_var_idx; ++vi) {
+                if (reg == CompilerState::HW_VAR_REGS[vi]) return CompilerState::HW_VAR_REGS[vi + shift];
+            }
+            return reg;
+        };
+
+        std::vector<BytecodeLine> clone;
+        clone.reserve(orig.size() + 4);
+        std::vector<size_t> orig_to_clone(orig_len + 1, 0);
+        std::vector<std::pair<size_t, size_t>> ret_jmps;
+
+        for (size_t i = 0; i < orig_len; ++i) {
+            orig_to_clone[i] = clone.size();
+            BytecodeLine bl = orig[i];
+            uint8_t op = bl.opcodes[0];
+
+            if (op == OP_RET_VAL) {
+                uint64_t r_ret = remap_var_reg(bl.operands[0]);
+                if (r_ret != dh_dst) {
+                    BytecodeLine mv{}; mv.op_count = 1; mv.opcodes[0] = OP_MOV_RR;
+                    mv.operands[0] = dh_dst; mv.operands[1] = r_ret;
+                    clone.push_back(mv);
+                }
+                BytecodeLine jp{}; jp.op_count = 1; jp.opcodes[0] = OP_JMP;
+                ret_jmps.push_back({clone.size(), 0});
+                clone.push_back(jp);
+                continue;
+            }
+            if (op == OP_RET_VOID) {
+                BytecodeLine jp{}; jp.op_count = 1; jp.opcodes[0] = OP_JMP;
+                ret_jmps.push_back({clone.size(), 0});
+                clone.push_back(jp);
+                continue;
+            }
+
+            if (i == 0 && op == OP_MOV_RR) {
+                bl.operands[0] = remap_var_reg(bl.operands[0]);
+                bl.operands[1] = hw_arg0;
+                clone.push_back(bl);
+                continue;
+            }
+
+            const StencilEntry& st = STENCIL_TABLE[op];
+            bool remapped[5] = {};
+            for (int r = 0; r < st.reloc_count; ++r) {
+                const auto& rel = st.relocs[r];
+                if (rel.kind >= PATCH_REX_R && rel.kind <= PATCH_OP_ADD_REG && !remapped[rel.operand_idx]) {
+                    bl.operands[rel.operand_idx] = remap_var_reg(bl.operands[rel.operand_idx]);
+                    remapped[rel.operand_idx] = true;
+                }
+            }
+            clone.push_back(bl);
+        }
+        orig_to_clone[orig_len] = clone.size();
+
+        size_t clone_base = call_pos;
+        size_t after_clone = clone_base + clone.size();
+
+        // Patch internal clone jumps
+        for (size_t ci = 0; ci < clone.size(); ++ci) {
+            uint8_t op = clone[ci].opcodes[0];
+            const StencilEntry& st = STENCIL_TABLE[op];
+            for (int r = 0; r < st.reloc_count; ++r) {
+                if (st.relocs[r].kind == PATCH_REL32_JMP) {
+                    bool is_ret_j = false;
+                    for (const auto& rj : ret_jmps) if (rj.first == ci) { is_ret_j = true; break; }
+                    if (is_ret_j) {
+                        clone[ci].operands[st.relocs[r].operand_idx] = after_clone;
+                    } else {
+                        size_t ot = static_cast<size_t>(clone[ci].operands[st.relocs[r].operand_idx]);
+                        size_t mapped = (ot <= orig_len) ? (clone_base + orig_to_clone[ot]) : after_clone;
+                        clone[ci].operands[st.relocs[r].operand_idx] = mapped;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Shift outer jumps targeting > call_pos by delta
+        int64_t delta = static_cast<int64_t>(clone.size()) - 1;
+        for (size_t li = 0; li < lines.size(); ++li) {
+            if (li == call_pos) continue;
+            uint8_t op = lines[li].opcodes[0];
+            const StencilEntry& st = STENCIL_TABLE[op];
+            for (int r = 0; r < st.reloc_count; ++r) {
+                if (st.relocs[r].kind == PATCH_REL32_JMP) {
+                    uint64_t& tgt = lines[li].operands[st.relocs[r].operand_idx];
+                    if (tgt > call_pos) tgt = static_cast<uint64_t>(static_cast<int64_t>(tgt) + delta);
+                    break;
+                }
+            }
+        }
+
+        // Splice clone in place of lines[call_pos]
+        lines.erase(lines.begin() + call_pos);
+        lines.insert(lines.begin() + call_pos, clone.begin(), clone.end());
+        for (uint32_t i = 0; i < static_cast<uint32_t>(lines.size()); ++i) lines[i].line_id = i;
     }
 
     void compile_def(int owner_cls) {
@@ -118,9 +265,57 @@ class Compiler {
         E.pre_alloc_hot(fc, S.cur, false);
         S.ctx_stack.push_back(std::move(fc));
         for (uint8_t p = 0; p < pc && p < 7; ++p) {
-            if (params[p].type == TY_FLOAT) { auto [xs, xr] = E.get_xmm_var(params[p].name); if (xr) E.emit(OP_XLOAD_MEM, xs, p); else { E.emit(OP_XLOAD_MEM, 0, p); E.emit(OP_XSTORE_MEM, xs, 0); } }
-            else E.emit(OP_LOAD_MEM, CompilerState::HW_VAR_REGS[p], p);
+            if (params[p].type == TY_FLOAT) {
+                auto [xs, xr] = E.get_xmm_var(params[p].name);
+                if (xr) E.emit(OP_XLOAD_MEM, xs, p); else { E.emit(OP_XLOAD_MEM, 0, p); E.emit(OP_XSTORE_MEM, xs, 0); }
+            } else if (p == 0) {
+                E.emit(OP_MOV_RR, CompilerState::HW_VAR_REGS[0], 2);
+            } else {
+                E.emit(OP_LOAD_MEM, CompilerState::HW_VAR_REGS[p], p);
+            }
         }
+
+        S.ctx().tail_fn_name = (owner_cls < 0) ? fname : "";
+        for (const auto& prm : params) S.ctx().tail_param_names.push_back(prm.name);
+
+        if (owner_cls < 0 && pc == 1 && params[0].type == TY_INT && rty == TY_INT) {
+            size_t bend = E.find_block_end(S.cur);
+            bool has_float = false, has_tail_add = false;
+            for (size_t i = S.cur; i < bend; ++i) {
+                Tok tt = S.toks[i].type;
+                if (tt == Tok::FloatLit || tt == Tok::Slash || tt == Tok::FloatCast) { has_float = true; break; }
+                if (tt == Tok::Return) {
+                    size_t j = i + 1; int pd = 0; size_t last_plus = 0;
+                    while (j < bend) {
+                        Tok jt = S.toks[j].type;
+                        if (!pd && (jt == Tok::Newline || jt == Tok::Dedent || jt == Tok::Eof)) break;
+                        if (jt == Tok::LParen || jt == Tok::LBracket || jt == Tok::LBrace) ++pd;
+                        else if (jt == Tok::RParen || jt == Tok::RBracket || jt == Tok::RBrace) --pd;
+                        else if (!pd && jt == Tok::Plus) last_plus = j;
+                        ++j;
+                    }
+                    if (last_plus > i + 1 && last_plus + 3 < j &&
+                        S.toks[last_plus + 1].type == Tok::Ident && S.toks[last_plus + 1].text == fname &&
+                        S.toks[last_plus + 2].type == Tok::LParen) {
+                        size_t k = last_plus + 3; int apd = 1; bool has_comma = false;
+                        while (k < j && apd > 0) {
+                            if (S.toks[k].type == Tok::LParen) ++apd;
+                            else if (S.toks[k].type == Tok::RParen) --apd;
+                            else if (apd == 1 && S.toks[k].type == Tok::Comma) has_comma = true;
+                            ++k;
+                        }
+                        if (!apd && k == j && !has_comma) has_tail_add = true;
+                    }
+                }
+            }
+            if (has_tail_add && !has_float) {
+                uint8_t acc_s = E.alloc_hidden();
+                E.store_val(acc_s, Val{0, true, 0});
+                S.ctx().tail_acc_slot = static_cast<int16_t>(acc_s);
+            }
+        }
+        S.ctx().tail_loop_line = static_cast<uint32_t>(S.lines().size());
+
         compile_block();
 
         if (!exp_ann) {
@@ -145,6 +340,9 @@ class Compiler {
             else { S.func_ret_cls[fname] = rcls; S.func_ret_type[fname] = rty; }
         }
         E.emit(OP_RET_VOID);
+        if (owner_cls < 0 && pc == 1 && params[0].type == TY_INT && rty == TY_INT) {
+            try_inline_self_ir(fid);
+        }
         S.ctx_stack.pop_back();
     }
 
@@ -265,10 +463,91 @@ class Compiler {
         }
         if (S.match(Tok::Return)) {
             if (S.peek().type == Tok::Newline || S.peek().type == Tok::Dedent || S.peek().type == Tok::Eof) { E.emit(OP_RET_VOID); return; }
+
+            if (S.ctx().tail_acc_slot < 0 && !S.ctx().tail_fn_name.empty() &&
+                S.peek().type == Tok::Ident && S.peek().text == S.ctx().tail_fn_name && S.peek(1).type == Tok::LParen) {
+                size_t k = S.cur + 2; int pd = 1; bool has_kw = false;
+                while (k < S.toks.size() && pd > 0) {
+                    if (S.toks[k].type == Tok::LParen) ++pd;
+                    else if (S.toks[k].type == Tok::RParen) --pd;
+                    else if (pd == 1 && S.toks[k].type == Tok::Assign) has_kw = true;
+                    ++k;
+                }
+                if (!pd && !has_kw && k < S.toks.size() &&
+                    (S.toks[k].type == Tok::Newline || S.toks[k].type == Tok::Dedent || S.toks[k].type == Tok::Eof)) {
+                    S.advance(); S.advance();
+                    std::vector<Val> args;
+                    while (S.peek().type != Tok::RParen && S.peek().type != Tok::Eof) { args.push_back(expr()); S.match(Tok::Comma); }
+                    S.match(Tok::RParen);
+                    if (args.size() == S.ctx().tail_param_names.size()) {
+                        std::vector<uint8_t> ts(args.size());
+                        for (size_t i = 0; i < args.size(); ++i) {
+                            if (args[i].type == TY_FLOAT) { ts[i] = E.alloc_xtemp(); E.store_xmm(ts[i], true, args[i]); }
+                            else { ts[i] = E.alloc_hidden(); E.store_val(ts[i], args[i]); }
+                        }
+                        for (size_t i = 0; i < args.size(); ++i) {
+                            const auto& pn = S.ctx().tail_param_names[i];
+                            if (args[i].type == TY_FLOAT) { auto [xs, xr] = E.get_xmm_var(pn); E.store_xmm(xs, xr, Val{ts[i],false,0,-1,TY_FLOAT,false,true}); }
+                            else { E.store_val(E.get_var(pn), Val{ts[i],false,0}); E.free_hidden(ts[i]); }
+                        }
+                        E.emit(OP_JMP, S.ctx().tail_loop_line);
+                        return;
+                    }
+                }
+            }
+
+            if (S.ctx().tail_acc_slot >= 0) {
+                size_t j = S.cur; int pd = 0; size_t last_plus = 0;
+                while (j < S.toks.size()) {
+                    Tok jt = S.toks[j].type;
+                    if (!pd && (jt == Tok::Newline || jt == Tok::Dedent || jt == Tok::Eof)) break;
+                    if (jt == Tok::LParen || jt == Tok::LBracket || jt == Tok::LBrace) ++pd;
+                    else if (jt == Tok::RParen || jt == Tok::RBracket || jt == Tok::RBrace) --pd;
+                    else if (!pd && jt == Tok::Plus) last_plus = j;
+                    ++j;
+                }
+                if (last_plus > S.cur && last_plus + 3 < j &&
+                    S.toks[last_plus + 1].type == Tok::Ident && S.toks[last_plus + 1].text == S.ctx().tail_fn_name &&
+                    S.toks[last_plus + 2].type == Tok::LParen) {
+                    size_t k = last_plus + 3; int apd = 1; bool has_comma = false;
+                    while (k < j && apd > 0) {
+                        if (S.toks[k].type == Tok::LParen) ++apd;
+                        else if (S.toks[k].type == Tok::RParen) --apd;
+                        else if (apd == 1 && S.toks[k].type == Tok::Comma) has_comma = true;
+                        ++k;
+                    }
+                    if (!apd && k == j && !has_comma) {
+                        Token saved_tok = S.toks[last_plus];
+                        S.toks[last_plus].type = Tok::Newline;
+                        Val lhs = expr();
+                        S.toks[last_plus] = saved_tok;
+                        S.advance(); S.advance(); S.advance();
+                        Val arg = expr();
+                        S.match(Tok::RParen);
+
+                        uint8_t acc_s = static_cast<uint8_t>(S.ctx().tail_acc_slot);
+                        uint8_t ah = E.as_hw(Val{acc_s, false, 0}, 0);
+                        E.emit(OP_ADD_RR, ah, E.as_hw(lhs, 1));
+                        E.commit_dst(acc_s, ah);
+                        E.store_val(E.get_var(S.ctx().tail_param_names[0]), arg);
+                        E.emit(OP_JMP, S.ctx().tail_loop_line);
+                        return;
+                    }
+                }
+            }
+
             Val r = expr();
             if (S.match(Tok::Comma)) {
                 std::vector<Val> els{r}; do { els.push_back(expr()); } while (S.match(Tok::Comma));
                 E.emit(OP_RET_VAL, E.as_hw(ListFeature::build_from_vals(E, els), 0)); return;
+            }
+            if (S.ctx().tail_acc_slot >= 0) {
+                uint8_t ah = E.as_hw(Val{static_cast<uint8_t>(S.ctx().tail_acc_slot), false, 0}, 1);
+                if (r.is_const && !r.imm) { E.emit(OP_RET_VAL, ah); return; }
+                uint8_t rh = E.as_hw(r, 0);
+                E.emit(OP_ADD3_RR, 0, rh, ah);
+                E.emit(OP_RET_VAL, 0);
+                return;
             }
             if (r.type == TY_FLOAT) E.emit(OP_XRET_VAL, E.as_xmm(r, 0)); else E.emit(OP_RET_VAL, E.as_hw(r, 0));
             return;
@@ -279,6 +558,47 @@ class Compiler {
         if (S.match(Tok::Print))    { BuiltinsFeature::compile_print(E); return; }
 
         if (S.match(Tok::While)) {
+            if (S.peek().type == Tok::Ident && S.peek(1).type == Tok::Lt && S.peek(2).type == Tok::Len &&
+                S.peek(3).type == Tok::LParen && S.peek(4).type == Tok::Ident && S.peek(5).type == Tok::RParen &&
+                S.peek(6).type == Tok::Colon) {
+                std::string lvar(S.peek().text), aname(S.peek(4).text);
+                bool is_list = S.ctx().var_defined.count(aname) && S.ctx().var_types.count(aname) && S.ctx().var_types.at(aname) == TY_LIST;
+                size_t be = E.find_block_end(S.cur + 7);
+                bool safe_arr = is_list, safe_lv = S.ctx().var_defined.count(lvar) && (!S.ctx().var_types.count(lvar) || S.ctx().var_types.at(lvar) == TY_INT);
+                if (safe_arr) {
+                    for (size_t k = S.cur + 7; k + 1 < be; ++k) {
+                        if (S.toks[k].type == Tok::Ident && S.toks[k].text == aname) {
+                            Tok nt = S.toks[k + 1].type;
+                            if (nt == Tok::Assign) { safe_arr = false; break; }
+                            if (nt == Tok::Dot && k + 2 < be) {
+                                std::string_view m = S.toks[k + 2].text;
+                                if (m=="append"||m=="pop"||m=="clear"||m=="extend"||m=="insert"||m=="remove") { safe_arr = false; break; }
+                            }
+                        }
+                        if (S.toks[k].type == Tok::Ident && S.toks[k].text == lvar) {
+                            if (S.toks[k + 1].type == Tok::MinusAssign || S.toks[k + 1].type == Tok::Assign) safe_lv = false;
+                        }
+                    }
+                }
+                if (safe_arr) {
+                    S.cur += 7;
+                    uint8_t lv = E.get_var(lvar), hlen = E.alloc_hidden(), lh = E.dst_hw(hlen, 0);
+                    E.emit(OP_LEN_ARR, lh, E.as_hw(Val{E.get_var(aname), false, 0}, 1));
+                    E.commit_dst(hlen, lh);
+                    uint32_t eg = E.emit(OP_CMP_JGE, E.as_hw(Val{lv,false,0}, 0), E.as_hw(Val{hlen,false,0}, 1), 0);
+                    uint32_t lb = static_cast<uint32_t>(S.lines().size());
+                    if (safe_lv && S.ctx().slot_u31[lv]) S.ctx().bounded_arr_var[lvar] = aname;
+                    size_t bm = S.ctx().break_stack.size(), cm = S.ctx().continue_stack.size();
+                    compile_block(); S.ctx().bounded_arr_var.erase(lvar);
+                    uint32_t ct = static_cast<uint32_t>(S.lines().size());
+                    while (S.ctx().continue_stack.size() > cm) { E.patch_jmp(S.ctx().continue_stack.back(), ct); S.ctx().continue_stack.pop_back(); }
+                    E.emit(OP_CMP_JL, E.as_hw(Val{lv,false,0}, 0), E.as_hw(Val{hlen,false,0}, 1), lb);
+                    uint32_t el = static_cast<uint32_t>(S.lines().size()); E.patch_jmp(eg, el);
+                    while (S.ctx().break_stack.size() > bm) { E.patch_jmp(S.ctx().break_stack.back(), el); S.ctx().break_stack.pop_back(); }
+                    E.free_hidden(hlen);
+                    return;
+                }
+            }
             size_t cp = S.cur; uint32_t eg = compile_cond_jump(false, 0); S.match(Tok::Colon);
             E.invalidate_u31(S.cur);
             uint32_t lb = static_cast<uint32_t>(S.lines().size());
@@ -399,7 +719,6 @@ class Compiler {
             uint32_t el = static_cast<uint32_t>(S.lines().size()); for (uint32_t j : ejs) E.patch_jmp(j, el); return;
         }
 
-        // Tuple assignment: a, b = ...
         if (t == Tok::Ident && S.peek(1).type == Tok::Comma) {
             std::vector<std::string> tgts; tgts.emplace_back(S.advance().text);
             while (S.match(Tok::Comma)) if (S.peek().type == Tok::Ident) tgts.emplace_back(S.advance().text);
@@ -594,6 +913,10 @@ class Compiler {
                     uint64_t fn_a = (last.opcodes[0]==OP_CALL_I64_1) ? last.operands[2] : (last.opcodes[0]==OP_CALL_I64_2 ? last.operands[3] : 0);
                     if (fn_a == reinterpret_cast<uint64_t>(&gsl_bridge_str_split) || fn_a == reinterpret_cast<uint64_t>(&gsl_bridge_dict_keys)) S.ctx().list_elem_types[nm] = TY_STR;
                     else if (fn_a == reinterpret_cast<uint64_t>(&gsl_bridge_str_chars) || fn_a == reinterpret_cast<uint64_t>(&gsl_bridge_str8_chars)) S.ctx().list_elem_types[nm] = TY_STR8;
+                    else if (fn_a == reinterpret_cast<uint64_t>(&gsl_bridge_list_set_etype) && S.lines().size() >= 2) {
+                        const auto& p2 = S.lines()[S.lines().size() - 2];
+                        if (p2.opcodes[0] == OP_LOAD_IMM32_R) S.ctx().list_elem_types[nm] = static_cast<ValType>(p2.operands[1]);
+                    }
                 }
                 if (v.type == TY_FLOAT) { auto [xs, xr] = E.get_xmm_var(nm); E.store_xmm(xs, xr, v); }
                 else { uint8_t d = E.get_var(nm); S.ctx().slot_u31[d] = v.u31; E.store_val(d, v); }
@@ -990,7 +1313,7 @@ class Compiler {
     }
 
     Val power(int ts = -1, bool tx = false) {
-        Val lhs = postfix(tx ? -1 : ts);
+        Val lhs = postfix(tx ? -1 : ts, tx);
         if (S.match(Tok::Pow)) {
             Val rhs = unary(-1, false), d_out; if (OopFeature::try_binop(E, lhs, Tok::Pow, rhs, ts, tx, d_out)) return d_out;
             if (lhs.type == TY_FLOAT || rhs.type == TY_FLOAT || (rhs.is_const && rhs.imm < 0)) {
@@ -1007,7 +1330,7 @@ class Compiler {
         return lhs;
     }
 
-    Val postfix(int ts = -1) {
+    Val postfix(int ts = -1, bool tx = false) {
         S.last_expr_ident.clear();
         if (S.peek().type == Tok::Ident && S.module_aliases.count(S.peek().text) && S.peek(1).type == Tok::Dot) {
             std::string_view al = S.advance().text; S.advance(); std::string_view mem = S.advance().text;
@@ -1038,7 +1361,7 @@ class Compiler {
             }
         }
 
-        Val cv = primary(ts, false); std::string ci = S.last_expr_ident;
+        Val cv = primary(ts, tx); std::string ci = S.last_expr_ident;
         while (S.peek().type == Tok::Dot || S.peek().type == Tok::LBracket) {
             if (S.match(Tok::Dot)) {
                 std::string_view mem = S.advance().text;
@@ -1088,7 +1411,7 @@ class Compiler {
                     if (dv == TY_FLOAT) { uint8_t dx = E.alloc_xtemp(); E.emit(OP_GP2X, dx, E.as_hw(r, 0)); cv = Val{dx,false,0,-1,TY_FLOAT,false,true}; }
                     else cv = r;
                 } else if (cv.type == TY_STR8 || cv.type == TY_STR) cv = StrFeature::at(E, cv, idx, ts);
-                else cv = ListFeature::get_item(E, cv, ci, idx, ts);
+                else cv = ListFeature::get_item(E, cv, ci, idx, ts, tx);
                 ci.clear();
             }
         }
@@ -1130,6 +1453,7 @@ class Compiler {
                 }
             }
             if (S.match(Tok::LParen)) {
+                bool no_live = (S.ctx().next_temp_slot == 128 && S.ctx().next_xmm_temp == 3);
                 std::vector<Val> pa; std::vector<std::pair<std::string, Val>> kw;
                 while (S.peek().type != Tok::RParen && S.peek().type != Tok::Eof) {
                     if (S.peek().type == Tok::Ident && S.peek(1).type == Tok::Assign) { std::string kn(S.advance().text); S.advance(); kw.push_back({std::move(kn), expr()}); }
@@ -1141,7 +1465,10 @@ class Compiler {
                 if (int ci = E.find_class(nm); ci >= 0) return OopFeature::instantiate(E, ci, pa, kw, (!tx)?ts:-1);
                 if (const size_t* fp = S.func_ids.find_ptr(nm)) {
                     int rc = S.func_ret_cls.count(nm) ? S.func_ret_cls.at(nm) : -1; ValType rt = S.func_ret_type.count(nm) ? S.func_ret_type.at(nm) : TY_INT;
-                    return emit_call_to_fid(*fp, pa, kw, ts, tx, rc, rt);
+                    bool prev_nl = S.next_call_no_live_temps; S.next_call_no_live_temps = no_live;
+                    Val res = emit_call_to_fid(*fp, pa, kw, ts, tx, rc, rt);
+                    S.next_call_no_live_temps = prev_nl;
+                    return res;
                 }
                 if (S.ctx().var_defined.count(nm) && S.ctx().var_cls.count(nm)) {
                     int vc = S.ctx().var_cls.at(nm);
