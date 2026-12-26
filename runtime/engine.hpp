@@ -202,22 +202,29 @@ public:
     }
 
     void compile_and_run(const std::vector<FunctionUnit>& funcs, int64_t* stack_base) {
+        if (funcs.empty()) return;
         for (size_t i = fn_table.size(); i < funcs.size(); ++i) fn_table.ensure_slot(i);
-        next_job.store(0, std::memory_order_relaxed);
-        for (int core = 0; core < 2; ++core) {
-            jit_threads[core] = std::thread([this, &funcs, core]() {
+
+        if (funcs.size() == 1) {
+            fn_table[0].store(patch_function(funcs[0]), std::memory_order_release);
+        } else {
+            next_job.store(0, std::memory_order_relaxed);
+            for (int core = 0; core < 2; ++core) {
+                jit_threads[core] = std::thread([this, &funcs, core]() {
 #if defined(__GLIBC__) && !defined(__ANDROID__)
-                cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(core, &cs); pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+                    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(core, &cs); pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
 #elif defined(_WIN32)
-                SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1ULL << core));
+                    SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1ULL << core));
 #endif
-                while (true) {
-                    size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= funcs.size()) break;
-                    fn_table[idx].store(patch_function(funcs[idx]), std::memory_order_release);
-                }
-            });
+                    while (true) {
+                        size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= funcs.size()) break;
+                        fn_table[idx].store(patch_function(funcs[idx]), std::memory_order_release);
+                    }
+                });
+            }
         }
+
         JITFunc entry = fn_table[0].load(std::memory_order_acquire);
         while (!entry) { cpu_pause(); entry = fn_table[0].load(std::memory_order_acquire); }
 

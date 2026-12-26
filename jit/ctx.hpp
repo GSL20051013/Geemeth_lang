@@ -19,6 +19,7 @@ struct ClassInfo {
     std::string name; int parent_cls{-1}; bool is_struct{false};
     uint8_t total_slots{1}, next_pack_bit{0}; int16_t cur_pack_slot{-1}; uint16_t total_struct_bits{0};
     std::vector<ClassField> fields; std::vector<ClassMethod> methods;
+    StrFlatMap<Val> class_attrs;
     int find_field(std::string_view n)  const noexcept { for (int i = 0; i < (int)fields.size(); ++i)  if (fields[i].name == n) return i; return -1; }
     int find_method(std::string_view n) const noexcept { for (int i = 0; i < (int)methods.size(); ++i) if (methods[i].name == n) return i; return -1; }
 };

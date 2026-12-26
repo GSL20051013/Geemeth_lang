@@ -121,16 +121,24 @@ inline void compile_class(IrEmitter& E) {
                     get_or_add_field(S, ci_idx, S.toks[i+2].text);
                 ++i;
             }
-        }
-        while (S.peek().type != Tok::Dedent && S.peek().type != Tok::Eof) {
+        }while (S.peek().type != Tok::Dedent && S.peek().type != Tok::Eof) {
             if (S.peek().type == Tok::Newline) { S.advance(); continue; }
             if (S.peek().type == Tok::Def) { if (S.peek(1).text == "__struct__") compile_struct(S, ci_idx); else S.cb_def(S, ci_idx); }
+            else if (S.peek().type == Tok::Ident && S.peek(1).type == Tok::Assign) {
+                std::string aname(S.advance().text); S.advance();
+                Val av = S.cb_expr(S, -1, false);
+                if (!av.is_const) {
+                    uint8_t hs = E.alloc_hidden(); E.store_val(hs, av);
+                    av = Val{hs, false, 0, av.cls_idx, av.type, av.u31, av.is_xmm};
+                }
+                S.classes[ci_idx].class_attrs[aname] = av;
+                get_or_add_field(S, ci_idx, aname).val_type = av.type;
+            }
             else S.advance();
         }
-        S.match(Tok::Dedent);
     }
 }
-
+inline void set_attr(IrEmitter& E, Val obj, std::string_view mem, Val rhs);
 inline Val instantiate(IrEmitter& E, int ci, const std::vector<Val>& pos, const std::vector<std::pair<std::string, Val>>& kw, int ts = -1) {
     auto& S = E.S; Val obj;
     if (S.classes[ci].is_struct) {
@@ -138,6 +146,7 @@ inline Val instantiate(IrEmitter& E, int ci, const std::vector<Val>& pos, const 
         uint8_t dst = (ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(), dh = E.dst_hw(dst, 0);
         E.emit(OP_LEA_FRAME, dh, base); E.commit_dst(dst, dh); obj = Val{dst, false, 0, ci, TY_INT};
     } else obj = E.call_c1(&gsl_bridge_alloc_obj, Val{0, true, std::max<uint8_t>(1, S.classes[ci].total_slots)}, TY_INT, ts, false, ci);
+    S.classes[ci].class_attrs.for_each([&](std::string_view k, const Val& v) { set_attr(E, obj, k, v); });
     int im = S.classes[ci].find_method("__init__");
     if (im >= 0 && S.engine_ptr) {
         std::vector<Val> full{obj}; full.insert(full.end(), pos.begin(), pos.end());

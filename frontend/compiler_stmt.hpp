@@ -531,6 +531,15 @@ protected:
             }
             if (S.peek(1).type == Tok::Dot) {
                 std::string on(S.advance().text); if (S.module_aliases.count(on)) { expr(); return; }
+                if (int ci = E.find_class(on); !S.ctx().var_defined.count(on) && ci >= 0) {
+                    S.advance(); std::string mem(S.advance().text);
+                    if (S.match(Tok::Assign)) {
+                        Val rhs = expr();
+                        if (!rhs.is_const) { uint8_t hs = E.alloc_hidden(); E.store_val(hs, rhs); rhs = Val{hs, false, 0, rhs.cls_idx, rhs.type, rhs.u31, rhs.is_xmm}; }
+                        S.classes[ci].class_attrs[mem] = rhs;
+                    }
+                    return;
+                }
                 if (!S.ctx().var_defined.count(on)) E.warn_undef(on);
                 Val co{ E.get_var(on), false, 0, S.ctx().var_cls.count(on)?S.ctx().var_cls.at(on):-1, S.ctx().var_types.count(on)?S.ctx().var_types.at(on):TY_INT };
                 S.advance(); std::string mem(S.advance().text);

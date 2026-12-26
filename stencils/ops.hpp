@@ -118,7 +118,18 @@ consteval StencilEntry call_jit(bool has_r1, bool is_self, bool no_save) {
     if (has_r1) s.mov_to_rdx(3);
     s.lea_rbx_disp(ABI_ARG0, 0);
     if (is_self) s.db(0xE8).self_rel32(1);
-    else { s.mov_imm64_reg(0, 1); s.db(0x48).db(0x8B).db(0x00).db(0x48).db(0x85).db(0xC0).db(0x74).db(0xF8).db(0xFF).db(0xD0); }
+    else {
+        uint8_t spin = s.e.length;
+        s.mov_imm64_reg(0, 1);
+        s.db(0x48).db(0x8B).db(0x00) // mov rax, [rax]
+         .db(0x48).db(0x85).db(0xC0) // test rax, rax
+         .db(0x75).db(0x04)          // jnz +4 (fast path straight to call)
+         .db(0xF3).db(0x90)          // pause
+         .db(0xEB);
+        uint8_t jb = s.e.length; s.db(0);
+        s.e.bytes[jb] = static_cast<uint8_t>(spin - (jb + 1));
+        s.db(0xFF).db(0xD0);         // call rax
+    }
     if (!no_save) s.restore_gp();
     return s.mov_from_rax(2).done();
 }

@@ -35,13 +35,23 @@ GSL_INLINE bool str_chunk_eq(int64_t a, int64_t b) noexcept {
     for (size_t i = 0, n = static_cast<size_t>((pa[-1] + 7) >> 3); i < n; ++i) if (pa[i] != pb[i]) return false;
     return true;
 }
-
 class BumpSlabArena {
     static constexpr size_t CHUNK_SIZE = 64 * 1024;
     std::vector<uint8_t*> chunks;
     size_t cursor{CHUNK_SIZE};
 public:
+    BumpSlabArena() = default;
     ~BumpSlabArena() { for (uint8_t* c : chunks) delete[] c; }
+    BumpSlabArena(const BumpSlabArena&) = delete;
+    BumpSlabArena& operator=(const BumpSlabArena&) = delete;
+    BumpSlabArena(BumpSlabArena&& o) noexcept : chunks(std::move(o.chunks)), cursor(o.cursor) { o.cursor = CHUNK_SIZE; }
+    BumpSlabArena& operator=(BumpSlabArena&& o) noexcept {
+        if (this != &o) {
+            for (uint8_t* c : chunks) delete[] c;
+            chunks = std::move(o.chunks); cursor = o.cursor; o.cursor = CHUNK_SIZE;
+        }
+        return *this;
+    }
     GSL_INLINE void* alloc(size_t bytes) noexcept {
         size_t al = (bytes + 7) & ~7ULL;
         if (GSL_UNLIKELY(al > 16384)) { uint8_t* b = new uint8_t[al]; chunks.push_back(b); return b; }

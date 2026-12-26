@@ -487,7 +487,13 @@ protected:
                 E.commit_dst(dst, dh); return Val{dst, false, 0, vc, vt};
             }
         }
-
+        if (S.peek().type == Tok::Ident && !S.ctx().var_defined.count(S.peek().text) && S.peek(1).type == Tok::Dot) {
+            if (int ci = E.find_class(S.peek().text); ci >= 0) {
+                S.advance(); S.advance(); std::string_view mem = S.advance().text;
+                if (const Val* av = S.classes[ci].class_attrs.find_ptr(mem)) return *av;
+                return Val{0, true, 0, -1, TY_INT, true};
+            }
+        }
         Val cv = primary(ts, tx); std::string ci = S.last_expr_ident;
         while (S.peek().type == Tok::Dot || S.peek().type == Tok::LBracket) {
             if (S.match(Tok::Dot)) {
