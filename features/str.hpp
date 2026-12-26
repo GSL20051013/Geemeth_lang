@@ -1,5 +1,7 @@
 #pragma once
 #include "../jit/ctx.hpp"
+#include <algorithm>
+#include <climits>
 
 namespace Geemeth {
 
@@ -9,7 +11,10 @@ GSL_INLINE std::string_view sv_from_str(int64_t ptr) noexcept {
     return { reinterpret_cast<const char*>(p), static_cast<size_t>(p[-1]) };
 }
 
+inline int64_t& slice_step_tls() noexcept { thread_local int64_t s = 1; return s; }
+
 extern "C" {
+inline int64_t gsl_bridge_set_slice_step(int64_t step) noexcept { slice_step_tls() = step; return 0; }
 inline int64_t gsl_bridge_len_str8(uint64_t d) noexcept {
     uint64_t z = (d - 0x0101010101010101ULL) & ~d & 0x8080808080808080ULL;
     return z ? static_cast<int64_t>(std::countr_zero(z) >> 3) : 8;
@@ -78,6 +83,38 @@ inline int64_t gsl_bridge_str_slice(int64_t ptr, int64_t st, int64_t en) noexcep
     if (st < 0) st += len; if (en < 0) en += len; st = std::max<int64_t>(0, st); en = std::min<int64_t>(len, en);
     return (en <= st) ? alloc_str_bytes(nullptr, 0) : alloc_str_bytes(reinterpret_cast<const char*>(ptr) + st, en - st);
 }
+inline int64_t gsl_bridge_str_slice_step_cur(int64_t ptr, int64_t st, int64_t en) noexcept {
+    int64_t step = slice_step_tls();
+    if (step == 0) { gsl_bridge_div0(); return alloc_str_bytes(nullptr, 0); }
+    int64_t len = gsl_bridge_len_str(ptr);
+    if (step > 0) {
+        st = (st == INT64_MIN) ? 0 : (st < 0 ? st + len : st); st = std::clamp<int64_t>(st, 0, len);
+        en = (en == INT64_MIN) ? len : (en < 0 ? en + len : en); en = std::clamp<int64_t>(en, 0, len);
+    } else {
+        st = (st == INT64_MIN) ? (len - 1) : (st < 0 ? st + len : st); if (st >= len) st = len - 1;
+        en = (en == INT64_MIN) ? -1 : (en < 0 ? en + len : en); if (en < -1) en = -1;
+    }
+    const char* s = reinterpret_cast<const char*>(ptr); std::string out;
+    if (step > 0) { for (int64_t i = st; i < en; i += step) out.push_back(s[i]); }
+    else          { for (int64_t i = st; i > en; i += step) out.push_back(s[i]); }
+    return alloc_str_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+inline int64_t gsl_bridge_str8_slice_step_cur(uint64_t d, int64_t st, int64_t en) noexcept {
+    int64_t step = slice_step_tls();
+    if (step == 0) { gsl_bridge_div0(); return 0; }
+    int64_t len = gsl_bridge_len_str8(d);
+    if (step > 0) {
+        st = (st == INT64_MIN) ? 0 : (st < 0 ? st + len : st); st = std::clamp<int64_t>(st, 0, len);
+        en = (en == INT64_MIN) ? len : (en < 0 ? en + len : en); en = std::clamp<int64_t>(en, 0, len);
+    } else {
+        st = (st == INT64_MIN) ? (len - 1) : (st < 0 ? st + len : st); if (st >= len) st = len - 1;
+        en = (en == INT64_MIN) ? -1 : (en < 0 ? en + len : en); if (en < -1) en = -1;
+    }
+    uint64_t res = 0; int64_t wi = 0;
+    if (step > 0) { for (int64_t i = st; i < en; i += step) res |= ((d >> (i * 8)) & 0xFFULL) << (wi++ * 8); }
+    else          { for (int64_t i = st; i > en; i += step) res |= ((d >> (i * 8)) & 0xFFULL) << (wi++ * 8); }
+    return static_cast<int64_t>(res);
+}
 inline int64_t gsl_bridge_str_chars(int64_t ptr) noexcept {
     int64_t len = gsl_bridge_len_str(ptr), cap = std::max<int64_t>(8, len);
     int64_t* buf = new int64_t[static_cast<size_t>(cap)]();
@@ -125,6 +162,16 @@ inline int64_t gsl_bridge_str_strip(int64_t ptr) noexcept {
     while (en > st && static_cast<unsigned char>(sv[en - 1]) <= ' ') --en;
     return alloc_str_bytes(sv.data() + st, static_cast<int64_t>(en - st));
 }
+inline int64_t gsl_bridge_str_lstrip(int64_t ptr) noexcept {
+    auto sv = sv_from_str(ptr); size_t st = 0;
+    while (st < sv.size() && static_cast<unsigned char>(sv[st]) <= ' ') ++st;
+    return alloc_str_bytes(sv.data() + st, static_cast<int64_t>(sv.size() - st));
+}
+inline int64_t gsl_bridge_str_rstrip(int64_t ptr) noexcept {
+    auto sv = sv_from_str(ptr); size_t en = sv.size();
+    while (en > 0 && static_cast<unsigned char>(sv[en - 1]) <= ' ') --en;
+    return alloc_str_bytes(sv.data(), static_cast<int64_t>(en));
+}
 inline int64_t gsl_bridge_str_find(int64_t hp, int64_t sp) noexcept { size_t p = sv_from_str(hp).find(sv_from_str(sp)); return p == std::string_view::npos ? -1 : static_cast<int64_t>(p); }
 inline int64_t gsl_bridge_str_startswith(int64_t hp, int64_t pp) noexcept { auto h = sv_from_str(hp), p = sv_from_str(pp); return (h.size() >= p.size() && h.substr(0, p.size()) == p) ? 1 : 0; }
 inline int64_t gsl_bridge_str_endswith(int64_t hp, int64_t sp) noexcept { auto h = sv_from_str(hp), s = sv_from_str(sp); return (h.size() >= s.size() && h.substr(h.size() - s.size()) == s) ? 1 : 0; }
@@ -170,6 +217,9 @@ inline int64_t gsl_bridge_str_split(int64_t hp, int64_t sp) noexcept {
         }
     }
     return reinterpret_cast<int64_t>(list_alloc().alloc_list(len, cap, buf, TY_STR));
+}
+inline int64_t gsl_bridge_str_splitlines(int64_t hp) noexcept {
+    return gsl_bridge_str_split(hp, alloc_str_bytes("\n", 1));
 }
 inline int64_t gsl_bridge_str_join(int64_t sp, int64_t lp) noexcept {
     auto sep = sv_from_str(sp); auto* lo = reinterpret_cast<ListObj*>(lp);
@@ -236,6 +286,7 @@ inline Val promote(IrEmitter& E, Val v) {
     if (v.type == TY_NONE) return literal(E, "None");
     if (v.type == TY_DICT && E.S.cb_dict_to_str) return E.call_c1(E.S.cb_dict_to_str, v, TY_STR);
     if (v.type == TY_LIST && E.S.cb_list_to_str) return E.call_c1(E.S.cb_list_to_str, v, TY_STR);
+    if (v.type == TY_SET  && E.S.cb_set_to_str)  return E.call_c1(E.S.cb_set_to_str,  v, TY_STR);
     return E.call_c1(&gsl_bridge_i64_to_str, v, TY_STR);
 }
 
@@ -270,19 +321,29 @@ inline Val at(IrEmitter& E, Val s, Val idx, int ts = -1) {
     return E.call_c2(&gsl_bridge_str_at, s, idx, TY_STR8, ts);
 }
 
-inline Val slice(IrEmitter& E, Val s, Val st, Val en, int ts = -1) {
+inline Val slice(IrEmitter& E, Val s, Val st, Val en, int ts = -1, Val step = Val{0, true, 1}) {
+    if (step.is_const && step.imm == 1) {
+        return (s.type == TY_STR8)
+            ? E.call_c3(&gsl_bridge_str8_slice, s, st, en, TY_STR8, ts)
+            : E.call_c3(&gsl_bridge_str_slice, s, st, en, TY_STR, ts);
+    }
+    E.call_c1(&gsl_bridge_set_slice_step, step, TY_NONE);
     return (s.type == TY_STR8)
-        ? E.call_c3(&gsl_bridge_str8_slice, s, st, en, TY_STR8, ts)
-        : E.call_c3(&gsl_bridge_str_slice, s, st, en, TY_STR, ts);
+        ? E.call_c3(&gsl_bridge_str8_slice_step_cur, s, st, en, TY_STR8, ts)
+        : E.call_c3(&gsl_bridge_str_slice_step_cur, s, st, en, TY_STR, ts);
 }
 
 inline Val method(IrEmitter& E, Val obj, std::string_view mname, const std::vector<Val>& args, int ts = -1) {
     Val s = promote(E, obj);
+    if (mname == "hexdigest") return s;
     #define M1(name, fn, rt, u31) if (mname == name) return E.call_c1(&fn, s, rt, ts, u31)
     #define M2(name, fn, rt, u31) if (mname == name && !args.empty()) return E.call_c2(&fn, s, promote(E, args[0]), rt, ts, u31)
     M1("upper", gsl_bridge_str_upper, TY_STR, false);
     M1("lower", gsl_bridge_str_lower, TY_STR, false);
     M1("strip", gsl_bridge_str_strip, TY_STR, false);
+    M1("lstrip", gsl_bridge_str_lstrip, TY_STR, false);
+    M1("rstrip", gsl_bridge_str_rstrip, TY_STR, false);
+    M1("splitlines", gsl_bridge_str_splitlines, TY_LIST, false);
     M1("isdigit", gsl_bridge_str_isdigit, TY_BOOL, true);
     M1("isalpha", gsl_bridge_str_isalpha, TY_BOOL, true);
     M2("find", gsl_bridge_str_find, TY_INT, false);

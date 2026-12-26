@@ -34,6 +34,16 @@ inline int64_t gsl_bridge_dict_values(int64_t d) noexcept {
     m->for_each([&](uint64_t, uint64_t v) { b[wi++] = static_cast<int64_t>(v); });
     return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b));
 }
+inline int64_t gsl_bridge_dict_items(int64_t d) noexcept {
+    auto* m = reinterpret_cast<FlatMap*>(d); int64_t n = m->size(), cap = std::max<int64_t>(8, n), wi = 0;
+    int64_t* b = new int64_t[static_cast<size_t>(cap)]();
+    m->for_each([&](uint64_t k, uint64_t v) {
+        int64_t* pair = new int64_t[8]();
+        pair[0] = static_cast<int64_t>(k); pair[1] = static_cast<int64_t>(v);
+        b[wi++] = reinterpret_cast<int64_t>(list_alloc().alloc_list(2, 8, pair, m->str_keys ? TY_STR : TY_INT, 1));
+    });
+    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b, TY_LIST));
+}
 inline int64_t gsl_bridge_dict_update(int64_t dd, int64_t sd) noexcept {
     auto* dst = reinterpret_cast<FlatMap*>(dd), *src = reinterpret_cast<FlatMap*>(sd);
     if (dst && src) src->for_each([&](uint64_t k, uint64_t v) { dst->set(k, v); }); return 0;
@@ -47,6 +57,19 @@ inline int64_t gsl_bridge_dict_pop(int64_t d, int64_t k) noexcept {
     if (!reinterpret_cast<FlatMap*>(d)->erase(static_cast<uint64_t>(k), out)) { emit_warning("[Geemeth Warning] KeyError: pop key not found in dict"); return 0; }
     return static_cast<int64_t>(out);
 }
+inline int64_t gsl_bridge_dict_to_str(int64_t ptr) noexcept {
+    auto* m = reinterpret_cast<FlatMap*>(ptr); if (!m) return alloc_str_bytes("{}", 2);
+    std::string out = "{"; bool first = true;
+    m->for_each([&](uint64_t k, uint64_t v) {
+        if (!first) out.append(", "); first = false;
+        if (m->str_keys) { out.push_back('\''); out.append(sv_from_str(static_cast<int64_t>(k))); out.push_back('\''); }
+        else { char b[24]; auto [p,_] = std::to_chars(b, b + 24, static_cast<int64_t>(k)); out.append(b, p); }
+        out.append(": ");
+        char b[24]; auto [p,_] = std::to_chars(b, b + 24, static_cast<int64_t>(v)); out.append(b, p);
+    });
+    out.push_back('}');
+    return alloc_str_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
 inline void gsl_bridge_print_dict(int64_t ptr) noexcept {
     auto* m = reinterpret_cast<FlatMap*>(ptr); if (!m) { writer().write_str("{}"); return; }
     writer().put_char('{'); bool first = true;
@@ -57,19 +80,6 @@ inline void gsl_bridge_print_dict(int64_t ptr) noexcept {
         writer().write_str(": "); writer().write_i64(static_cast<int64_t>(v));
     });
     writer().put_char('}');
-}
-inline int64_t gsl_bridge_dict_to_str(int64_t ptr) noexcept {
-    auto* m = reinterpret_cast<FlatMap*>(ptr); if (!m) return alloc_str_bytes("{}", 2);
-    std::string out = "{"; bool first = true;
-    m->for_each([&](uint64_t k, uint64_t v) {
-        if (!first) out.append(", "); first = false;
-        if (m->str_keys) { out.push_back('\''); out.append(sv_from_str(static_cast<int64_t>(k))); out.push_back('\''); }
-        else { char b[24]; auto [p,_] = std::to_chars(b, b+24, static_cast<int64_t>(k)); out.append(b, p); }
-        out.append(": ");
-        char b[24]; auto [p,_] = std::to_chars(b, b+24, static_cast<int64_t>(v)); out.append(b, p);
-    });
-    out.push_back('}');
-    return alloc_str_bytes(out.data(), static_cast<int64_t>(out.size()));
 }
 } // extern "C"
 
@@ -185,6 +195,7 @@ inline Val method(IrEmitter& E, Val obj, std::string_view mname, const std::vect
     if (mname == "clear")  return E.call_c1(&gsl_bridge_dict_clear, obj, TY_NONE);
     if (mname == "keys")   return E.call_c1(&gsl_bridge_dict_keys, obj, TY_LIST, ts);
     if (mname == "values") return E.call_c1(&gsl_bridge_dict_values, obj, TY_LIST, ts);
+    if (mname == "items")  return E.call_c1(&gsl_bridge_dict_items, obj, TY_LIST, ts);
     if (mname == "update" && !args.empty()) return E.call_c2(&gsl_bridge_dict_update, obj, args[0], TY_NONE);
     if (mname == "copy")   return E.call_c1(&gsl_bridge_dict_copy, obj, TY_DICT, ts);
     return Val{0, true, 0};

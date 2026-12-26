@@ -9,6 +9,7 @@ struct NativeLibDef {
     size_t                  sym_count;
     bool (*get_const)(std::string_view sym, Val& out);
     Val  (*emit_call)(IrEmitter& E, std::string_view fn, const std::vector<Val>& args, int ts, bool tx);
+    bool (*emit_prop)(IrEmitter& E, std::string_view sym, int ts, Val& out){nullptr};
 };
 
 class NativeLibRegistry {

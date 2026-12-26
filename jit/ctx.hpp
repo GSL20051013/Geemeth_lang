@@ -49,6 +49,9 @@ struct FuncContext {
     std::vector<std::string> tail_param_names;
     std::vector<uint8_t> free_var_slots;
     std::vector<uint32_t> break_stack, continue_stack;
+    int32_t try_depth{0};
+    std::vector<std::vector<uint32_t>> try_fail_jmps;
+    StrFlatSet global_vars;
 };
 
 struct CompilerState {
@@ -85,6 +88,9 @@ struct CompilerState {
     Val      (*cb_method)(CompilerState&, Val, std::string_view, std::string_view, int){nullptr};
     int64_t  (*cb_dict_to_str)(int64_t){nullptr};
     int64_t  (*cb_list_to_str)(int64_t){nullptr};
+    int64_t  (*cb_set_to_str)(int64_t){nullptr};
+    size_t   lambda_counter{0};
+    std::vector<std::string> pkg_dir_stack;
 
     ~CompilerState() { for (char* p : string_arena) delete[] p; for (int64_t* mf : module_frames) delete[] mf; }
     GSL_INLINE const Token& peek(size_t off = 0) const noexcept { return (cur + off < toks.size()) ? toks[cur + off] : toks.back(); }

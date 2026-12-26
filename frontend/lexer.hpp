@@ -9,13 +9,14 @@ enum class Tok : uint8_t {
     Ident, IntLit, FloatLit, StrLit,
     Def, Class, Return, Pass, While, For, PFor, In, Range, If, Elif, Else, Break, Continue,
     Import, From, As, Super, True, False, None, And, Or, Not, Is,
+    Try, Except, Finally, Raise, With, Lambda, Global, Nonlocal, Assert, Del,
     Print, Input, IntCast, FloatCast, StrCast, Len,
     Assign, PlusAssign, MinusAssign, MulAssign, DivAssign, FloorDivAssign, ModAssign, PowAssign,
     AndAssign, OrAssign, XorAssign, ShlAssign, ShrAssign,
     Plus, Minus, Star, Pow, Slash, FloorDiv, Percent,
     BitAnd, BitOr, BitXor, BitNot, Shl, Shr,
     Eq, Ne, Lt, Le, Gt, Ge,
-    Arrow, Colon, Comma, Dot, LParen, RParen, LBracket, RBracket, LBrace, RBrace
+    Arrow, Colon, Comma, Dot, At, Semi, LParen, RParen, LBracket, RBracket, LBrace, RBrace
 };
 
 struct Token { Tok type{Tok::Eof}; std::string_view text; int64_t val{0}; };
@@ -120,9 +121,12 @@ public:
             if (c == '\\' && (peek() == '\n' || peek() == '\r')) { if (peek() == '\r') advance(); if (peek() == '\n') advance(); continue; }
             if (c == '\n') { at_start = true; if (!bdepth) toks.push_back({Tok::Newline, "\n", 0}); continue; }
             if (c == '#') { while (peek() != '\n' && peek() != '\0') advance(); continue; }
-            if ((c == 'f' || c == 'F') && (peek() == '"' || peek() == '\'')) {
+            if ((c == 'f' || c == 'F' || c == 'r' || c == 'R' || c == 'b' || c == 'B') && (peek() == '"' || peek() == '\'')) {
+                bool is_f = (c == 'f' || c == 'F');
                 char q = advance(); bool tri = (peek() == q && peek(1) == q); if (tri) { advance(); advance(); }
-                lex_fstring(q, tri, toks); continue;
+                if (is_f) lex_fstring(q, tri, toks);
+                else toks.push_back({Tok::StrLit, read_string_body(q, tri), 0});
+                continue;
             }
             if (c == '"' || c == '\'') {
                 bool tri = (peek() == c && peek(1) == c); if (tri) { advance(); advance(); }
@@ -140,6 +144,8 @@ public:
             case '~': toks.push_back({Tok::BitNot,"~",0}); continue;
             case ':': toks.push_back({Tok::Colon,":",0}); continue;
             case ',': toks.push_back({Tok::Comma,",",0}); continue;
+            case '@': toks.push_back({Tok::At,"@",0}); continue;
+            case ';': toks.push_back({Tok::Semi,";",0}); continue;
             case '(': ++bdepth; toks.push_back({Tok::LParen,"(",0}); continue;
             case ')': if (bdepth > 0) --bdepth; toks.push_back({Tok::RParen,")",0}); continue;
             case '[': ++bdepth; toks.push_back({Tok::LBracket,"[",0}); continue;
@@ -152,6 +158,7 @@ public:
             case '>': toks.push_back(match('>') ? (match('=') ? Token{Tok::ShrAssign,">>=",0} : Token{Tok::Shr,">>",0}) : (match('=') ? Token{Tok::Ge,">=",0} : Token{Tok::Gt,">",0})); continue;
             default: break;
             }
+            if (c == '.' && peek() == '.' && peek(1) == '.') { advance(); advance(); toks.push_back({Tok::None, "...", 0}); continue; }
             if (c == '.' && std::isdigit(static_cast<unsigned char>(peek()))) {
                 char buf[64]; size_t bi = 0; buf[bi++] = '.';
                 while ((std::isdigit(static_cast<unsigned char>(peek())) || peek() == '_') && bi < 62) { char d = advance(); if (d != '_') buf[bi++] = d; }
@@ -206,14 +213,21 @@ public:
                 if (s == "if") kw = Tok::If; else if (s == "in") kw = Tok::In; else if (s == "or") kw = Tok::Or;
                 else if (s == "is") kw = Tok::Is; else if (s == "as") kw = Tok::As; else if (s == "def") kw = Tok::Def;
                 else if (s == "for") kw = Tok::For; else if (s == "and") kw = Tok::And; else if (s == "not") kw = Tok::Not;
+                else if (s == "try") kw = Tok::Try; else if (s == "del") kw = Tok::Del;
                 else if (s == "int") kw = Tok::IntCast; else if (s == "str") kw = Tok::StrCast; else if (s == "len") kw = Tok::Len;
                 else if (s == "elif") kw = Tok::Elif; else if (s == "else") kw = Tok::Else; else if (s == "pass") kw = Tok::Pass;
                 else if (s == "pfor") kw = Tok::PFor; else if (s == "from") kw = Tok::From; else if (s == "None") kw = Tok::None;
+                else if (s == "with") kw = Tok::With;
                 else if (s == "True") { toks.push_back({Tok::True, s, 1}); continue; }
                 else if (s == "while") kw = Tok::While; else if (s == "class") kw = Tok::Class; else if (s == "range") kw = Tok::Range;
                 else if (s == "break") kw = Tok::Break; else if (s == "False") kw = Tok::False; else if (s == "print") kw = Tok::Print;
                 else if (s == "input") kw = Tok::Input; else if (s == "float") kw = Tok::FloatCast; else if (s == "super") kw = Tok::Super;
-                else if (s == "return") kw = Tok::Return; else if (s == "import") kw = Tok::Import; else if (s == "continue") kw = Tok::Continue;
+                else if (s == "raise") kw = Tok::Raise;
+                else if (s == "return") kw = Tok::Return; else if (s == "import") kw = Tok::Import;
+                else if (s == "except") kw = Tok::Except; else if (s == "lambda") kw = Tok::Lambda;
+                else if (s == "global") kw = Tok::Global; else if (s == "assert") kw = Tok::Assert;
+                else if (s == "finally") kw = Tok::Finally; else if (s == "nonlocal") kw = Tok::Nonlocal;
+                else if (s == "continue") kw = Tok::Continue;
                 toks.push_back({kw, s, 0}); continue;
             }
         }

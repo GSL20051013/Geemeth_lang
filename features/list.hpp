@@ -5,6 +5,10 @@
 namespace Geemeth {
 
 extern "C" {
+int64_t gsl_bridge_list_appendleft(int64_t lp, int64_t v) noexcept;
+int64_t gsl_bridge_list_popleft(int64_t lp) noexcept;
+int64_t gsl_bridge_list_rotate(int64_t lp, int64_t n) noexcept;
+
 inline int64_t gsl_bridge_alloc_list(int64_t count, int64_t init_val) noexcept {
     if (count < 0) count = 0;
     int64_t cap = std::max<int64_t>(8, count);
@@ -55,7 +59,7 @@ inline int64_t gsl_bridge_list_copy(int64_t p) noexcept {
     auto* l = reinterpret_cast<ListObj*>(p); int64_t n = l ? l->len : 0, cap = std::max<int64_t>(8, n);
     int64_t* b = new int64_t[static_cast<size_t>(cap)]();
     if (n > 0) std::memcpy(b, l->data, static_cast<size_t>(n) * 8);
-    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b, l ? l->elem_type : TY_INT));
+    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b, l ? l->elem_type : TY_INT, l ? l->is_tuple : 0));
 }
 inline int64_t gsl_bridge_list_sorted(int64_t p, int64_t rev) noexcept { int64_t c = gsl_bridge_list_copy(p); gsl_bridge_list_sort(c, rev); return c; }
 inline int64_t gsl_bridge_list_extend(int64_t p, int64_t op) noexcept { auto* l = reinterpret_cast<ListObj*>(p), *o = reinterpret_cast<ListObj*>(op); if (l && o) for (int64_t i = 0; i < o->len; ++i) gsl_bridge_list_append(p, o->data[i]); return 0; }
@@ -94,7 +98,27 @@ inline int64_t gsl_bridge_list_slice(int64_t p, int64_t st, int64_t en) noexcept
     int64_t n = en > st ? en - st : 0, cap = std::max<int64_t>(8, n);
     int64_t* b = new int64_t[static_cast<size_t>(cap)]();
     if (n > 0) std::memcpy(b, l->data + st, static_cast<size_t>(n) * 8);
-    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b, l ? l->elem_type : TY_INT));
+    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b, l ? l->elem_type : TY_INT, l ? l->is_tuple : 0));
+}
+inline int64_t gsl_bridge_list_slice_step_cur(int64_t p, int64_t st, int64_t en) noexcept {
+    int64_t step = slice_step_tls(); if (step == 0) { gsl_bridge_div0(); return gsl_bridge_alloc_list(0, 0); }
+    auto* l = reinterpret_cast<ListObj*>(p); int64_t len = l ? l->len : 0;
+    if (step > 0) {
+        st = (st == INT64_MIN) ? 0 : (st < 0 ? st + len : st); st = std::clamp<int64_t>(st, 0, len);
+        en = (en == INT64_MIN) ? len : (en < 0 ? en + len : en); en = std::clamp<int64_t>(en, 0, len);
+    } else {
+        st = (st == INT64_MIN) ? (len - 1) : (st < 0 ? st + len : st); if (st >= len) st = len - 1;
+        en = (en == INT64_MIN) ? -1 : (en < 0 ? en + len : en); if (en < -1) en = -1;
+    }
+    std::vector<int64_t> tmp;
+    if (l) {
+        if (step > 0) { for (int64_t i = st; i < en; i += step) tmp.push_back(l->data[i]); }
+        else          { for (int64_t i = st; i > en; i += step) tmp.push_back(l->data[i]); }
+    }
+    int64_t n = static_cast<int64_t>(tmp.size()), cap = std::max<int64_t>(8, n);
+    int64_t* b = new int64_t[static_cast<size_t>(cap)]();
+    if (n > 0) std::memcpy(b, tmp.data(), static_cast<size_t>(n) * 8);
+    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, b, l ? l->elem_type : TY_INT, l ? l->is_tuple : 0));
 }
 inline int64_t gsl_bridge_list_has(int64_t p, int64_t v) noexcept { auto* l = reinterpret_cast<ListObj*>(p); if (l) for (int64_t i = 0; i < l->len; ++i) if (l->data[i] == v) return 1; return 0; }
 inline int64_t gsl_bridge_list_sum(int64_t p) noexcept { auto* l = reinterpret_cast<ListObj*>(p); int64_t s = 0; if (l) for (int64_t i = 0; i < l->len; ++i) s += l->data[i]; return s; }
@@ -113,9 +137,10 @@ inline int64_t gsl_bridge_list_to_str(int64_t ptr) noexcept {
                 out.push_back('\'');
                 out.append(reinterpret_cast<const char*>(&v), static_cast<size_t>(gsl_bridge_len_str8(static_cast<uint64_t>(v))));
                 out.push_back('\'');
-            } else if (lo->elem_type == TY_STR) { out.push_back('\''); out.append(sv_from_str(v)); out.push_back('\''); }
-            else if (lo->elem_type == TY_FLOAT) { char b[32]; auto [p,_] = std::to_chars(b, b+32, std::bit_cast<double>(v)); out.append(b, p); }
-            else if (lo->elem_type == TY_BOOL)  out.append(v ? "True" : "False");
+            } else if (lo->elem_type == TY_STR)   { out.push_back('\''); out.append(sv_from_str(v)); out.push_back('\''); }
+            else if (lo->elem_type == TY_LIST)   { out.append(sv_from_str(gsl_bridge_list_to_str(v))); }
+            else if (lo->elem_type == TY_FLOAT)  { char b[32]; auto [p,_] = std::to_chars(b, b+32, std::bit_cast<double>(v)); out.append(b, p); }
+            else if (lo->elem_type == TY_BOOL)   out.append(v ? "True" : "False");
             else { char b[24]; auto [p,_] = std::to_chars(b, b+24, v); out.append(b, p); }
         }
         if (lo->is_tuple && lo->len == 1) out.push_back(',');
@@ -130,8 +155,9 @@ inline void gsl_bridge_print_list(int64_t ptr) noexcept {
         for (int64_t i = 0; i < lo->len; ++i) {
             if (i > 0) writer().write_str(", ");
             int64_t v = lo->data[i];
-            if (lo->elem_type == TY_STR8) { writer().put_char('\''); writer().write_str8(static_cast<uint64_t>(v)); writer().put_char('\''); }
+            if (lo->elem_type == TY_STR8)     { writer().put_char('\''); writer().write_str8(static_cast<uint64_t>(v)); writer().put_char('\''); }
             else if (lo->elem_type == TY_STR) { writer().put_char('\''); gsl_bridge_print_str_arr(v); writer().put_char('\''); }
+            else if (lo->elem_type == TY_LIST)  gsl_bridge_print_list(v);
             else if (lo->elem_type == TY_FLOAT) writer().write_f64(std::bit_cast<double>(v));
             else if (lo->elem_type == TY_BOOL)  writer().write_str(v ? "True" : "False");
             else writer().write_i64(v);
@@ -181,11 +207,8 @@ inline Val get_item(IrEmitter& E, Val lst, std::string_view lst_name, Val idx, i
 inline void set_item(IrEmitter& E, uint8_t arr_slot, std::string_view name, Val idx, Val rhs, bool is_aug = false, bool is_sub = false) {
     bool in_b = E.is_inbounds(idx, name);
     if (!is_aug) {
-        if (rhs.type == TY_FLOAT && in_b) {
-            E.emit(OP_XARR_SET, E.as_hw(Val{arr_slot, false, 0}, 0), E.as_hw(idx, 1), E.as_xmm(rhs, 2));
-        } else {
-            E.emit(in_b ? OP_ARR_SET : OP_ARR_SET_CHK, E.as_hw(Val{arr_slot, false, 0}, 0), E.as_hw(idx, 1), E.as_hw(rhs, 2));
-        }
+        if (rhs.type == TY_FLOAT && in_b) E.emit(OP_XARR_SET, E.as_hw(Val{arr_slot,false,0}, 0), E.as_hw(idx, 1), E.as_xmm(rhs, 2));
+        else E.emit(in_b ? OP_ARR_SET : OP_ARR_SET_CHK, E.as_hw(Val{arr_slot, false, 0}, 0), E.as_hw(idx, 1), E.as_hw(rhs, 2));
         return;
     }
     uint8_t cur_v = E.alloc_temp(), ch = E.dst_hw(cur_v, 2);
@@ -205,15 +228,18 @@ inline Val method(IrEmitter& E, Val obj, std::string_view obj_name, std::string_
         return E.call_c2(&gsl_bridge_list_append, obj, args[0], TY_NONE);
     }
     if (mname == "pop") { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c2(&gsl_bridge_list_pop, obj, args.empty() ? Val{0, true, -1} : args[0], TY_INT, ts); }
-    if (mname == "clear") { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c1(&gsl_bridge_list_clear, obj, TY_NONE); }
+    if (mname == "appendleft" && !args.empty()) { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c2(&gsl_bridge_list_appendleft, obj, args[0], TY_NONE); }
+    if (mname == "popleft") { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c1(&gsl_bridge_list_popleft, obj, TY_INT, ts); }
+    if (mname == "rotate")  return E.call_c2(&gsl_bridge_list_rotate, obj, args.empty() ? Val{0, true, 1} : args[0], TY_NONE);
+    if (mname == "clear")   { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c1(&gsl_bridge_list_clear, obj, TY_NONE); }
     if (mname == "reverse") return E.call_c1(&gsl_bridge_list_reverse, obj, TY_NONE);
-    if (mname == "sort") return E.call_c2(&gsl_bridge_list_sort, obj, args.empty() ? Val{0, true, 0} : args[0], TY_NONE);
-    if (mname == "copy") return E.call_c1(&gsl_bridge_list_copy, obj, TY_LIST, ts);
+    if (mname == "sort")    return E.call_c2(&gsl_bridge_list_sort, obj, args.empty() ? Val{0, true, 0} : args[0], TY_NONE);
+    if (mname == "copy")    return E.call_c1(&gsl_bridge_list_copy, obj, TY_LIST, ts);
     if (mname == "extend" && !args.empty()) { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c2(&gsl_bridge_list_extend, obj, args[0], TY_NONE); }
     if (mname == "insert" && args.size() >= 2) { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c3(&gsl_bridge_list_insert, obj, args[0], args[1], TY_NONE); }
     if (mname == "remove" && !args.empty()) { if (!obj_name.empty()) E.S.const_list_lens.erase(obj_name); return E.call_c2(&gsl_bridge_list_remove, obj, args[0], TY_NONE); }
-    if (mname == "count" && !args.empty()) return E.call_c2(&gsl_bridge_list_count, obj, args[0], TY_INT, ts, true);
-    if (mname == "index" && !args.empty()) return E.call_c2(&gsl_bridge_list_index, obj, args[0], TY_INT, ts);
+    if (mname == "count" && !args.empty())  return E.call_c2(&gsl_bridge_list_count, obj, args[0], TY_INT, ts, true);
+    if (mname == "index" && !args.empty())  return E.call_c2(&gsl_bridge_list_index, obj, args[0], TY_INT, ts);
     E.warn("[Geemeth Warning] AttributeError: 'list' object has no attribute '" + std::string(mname) + "'");
     return Val{0, true, 0};
 }
@@ -288,7 +314,7 @@ inline Val literal_or_comp(IrEmitter& E, int ts = -1) {
         if (elems[0].type != TY_INT) E.call_c2(&gsl_bridge_list_set_etype, res, Val{0, true, static_cast<int64_t>(elems[0].type)}, TY_NONE);
         return res;
     }
-    return build_from_vals(E, elems, ts);
+    return build_from_vals(E, std::move(elems), ts, false);
 }
 
 } // namespace ListFeature

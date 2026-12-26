@@ -37,7 +37,14 @@ namespace Geemeth {
 enum FieldKind : uint8_t { FLD_WORD = 0, FLD_BIT = 1, FLD_PBIT_ARR = 2, FLD_ARR = 3 };
 enum ValType   : uint8_t {
     TY_INT = 0, TY_FLOAT = 1, TY_STR8 = 2, TY_STR = 3,
-    TY_LIST = 4, TY_DICT = 5, TY_BOOL = 6, TY_NONE = 7
+    TY_LIST = 4, TY_DICT = 5, TY_BOOL = 6, TY_NONE = 7,
+    TY_SET = 8, TY_FILE = 9, TY_RE_MATCH = 10, TY_FN = 11
+};
+
+enum ExcCode : int64_t {
+    EXC_NONE = 0, EXC_EXCEPTION = 1, EXC_VALUE = 2, EXC_KEY = 3,
+    EXC_INDEX = 4, EXC_TYPE = 5, EXC_ZERO_DIV = 6, EXC_IMPORT = 7,
+    EXC_ATTR = 8, EXC_FILE = 9, EXC_RUNTIME = 10, EXC_ASSERT = 11
 };
 
 struct ListObj {
@@ -47,6 +54,15 @@ struct ListObj {
     uint8_t  elem_type{TY_INT};
     uint8_t  is_tuple{0};
 };
+
+inline int    g_cli_argc = 0;
+inline char** g_cli_argv = nullptr;
+
+struct ExcState {
+    int64_t code{0};
+    char    msg[256]{};
+};
+inline ExcState& exc_state() noexcept { thread_local ExcState e; return e; }
 
 GSL_INLINE void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -192,9 +208,27 @@ struct FileReader {
     }
 };
 
-extern "C" inline int64_t gsl_bridge_div0() noexcept {
+extern "C" {
+inline int64_t gsl_bridge_div0() noexcept {
+    exc_state().code = EXC_ZERO_DIV;
+    std::snprintf(exc_state().msg, sizeof(exc_state().msg), "division or modulo by zero");
     emit_warning("[Geemeth Warning] ZeroDivisionError: division or modulo by zero (returning 0)");
     return 0;
 }
+inline int64_t gsl_bridge_exc_check() noexcept { return exc_state().code; }
+inline void    gsl_bridge_exc_clear() noexcept { exc_state().code = EXC_NONE; exc_state().msg[0] = '\0'; }
+inline int64_t gsl_bridge_exc_raise(int64_t code, int64_t msg_ptr) noexcept {
+    exc_state().code = code ? code : EXC_EXCEPTION;
+    if (msg_ptr) {
+        const uint64_t* p = reinterpret_cast<const uint64_t*>(msg_ptr);
+        size_t n = std::min<size_t>(static_cast<size_t>(p[-1]), sizeof(exc_state().msg) - 1);
+        std::memcpy(exc_state().msg, p, n);
+        exc_state().msg[n] = '\0';
+    } else {
+        exc_state().msg[0] = '\0';
+    }
+    return exc_state().code;
+}
+} // extern "C"
 
 } // namespace Geemeth
