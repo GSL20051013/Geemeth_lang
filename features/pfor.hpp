@@ -2,14 +2,14 @@
 #include "../jit/ctx.hpp"
 
 namespace Geemeth {
-
 namespace PForFeature {
 
 inline bool analyze(const IrEmitter& E, size_t body_pos, std::string_view loop_var, bool explicit_pfor,
                     std::vector<std::string>& captures, std::vector<std::string>& reductions, size_t& body_end) {
     const auto& S = E.S; body_end = E.find_block_end(body_pos);
     if (S.ctx().in_pfor_worker) return false;
-    StrFlatMap<bool> is_red(16), is_read(16), is_local(16); std::vector<std::string> ordered;
+    StrFlatMap<bool> is_red(16), is_read(16), is_local(16), arr_written(8), arr_read(8);
+    std::vector<std::string> ordered;
     int depth = 0; size_t i = body_pos;
     while (i < body_end && S.toks[i].type == Tok::Newline) ++i;
     if (i < body_end && S.toks[i].type == Tok::Indent) ++i;
@@ -29,10 +29,14 @@ inline bool analyze(const IrEmitter& E, size_t body_pos, std::string_view loop_v
             }
             if (i + 1 < body_end && S.toks[i + 1].type == Tok::LBracket) {
                 if (const ValType* vt = S.ctx().var_types.find_ptr(tk.text); vt && *vt == TY_DICT) return false;
+                size_t j = i + 2; int bd = 1; while (j < body_end && bd > 0) { if (S.toks[j].type == Tok::LBracket) ++bd; else if (S.toks[j].type == Tok::RBracket) --bd; ++j; }
+                bool is_w = (j < body_end && S.toks[j].type >= Tok::Assign && S.toks[j].type <= Tok::ShrAssign);
                 if (!explicit_pfor) {
-                    size_t j = i + 2; int bd = 1; while (j < body_end && bd > 0) { if (S.toks[j].type == Tok::LBracket) ++bd; else if (S.toks[j].type == Tok::RBracket) --bd; ++j; }
-                    if (j < body_end && S.toks[j].type >= Tok::Assign && S.toks[j].type <= Tok::ShrAssign)
+                    if (is_w) {
                         if (!(i + 3 < body_end && S.toks[i+2].type == Tok::Ident && S.toks[i+2].text == loop_var && S.toks[i+3].type == Tok::RBracket)) return false;
+                        arr_written[tk.text] = true;
+                    } else arr_read[tk.text] = true;
+                    if (arr_written.count(tk.text) && arr_read.count(tk.text)) return false;
                 }
                 if (S.ctx().var_defined.count(tk.text) && !is_read.count(tk.text)) { is_read[tk.text] = true; ordered.emplace_back(tk.text); }
                 continue;
@@ -106,7 +110,7 @@ inline void compile_worker(IrEmitter& E, size_t body_pos, std::string_view loop_
     if (!wctx.var_slots.count(loop_var)) wctx.var_slots[loop_var] = IrEmitter::alloc_slot_from(wctx);
     uint8_t w_loop = wctx.var_slots[loop_var], w_stop = IrEmitter::alloc_slot_from(wctx);
     wctx.var_defined.insert(loop_var);
-    for (const auto& c : captures) { if (!wctx.var_slots.count(c)) wctx.var_slots[c] = IrEmitter::alloc_slot_from(wctx); wctx.var_defined.insert(c); }
+    for (const auto& c : captures)   { if (!wctx.var_slots.count(c)) wctx.var_slots[c] = IrEmitter::alloc_slot_from(wctx); wctx.var_defined.insert(c); }
     for (const auto& r : reductions) { if (!wctx.var_slots.count(r)) wctx.var_slots[r] = IrEmitter::alloc_slot_from(wctx); wctx.var_defined.insert(r); }
     for (const auto& c : captures) {
         if (const ValType* vt = S.ctx().var_types.find_ptr(c)) wctx.var_types[c] = *vt;
@@ -141,8 +145,7 @@ inline void compile_worker(IrEmitter& E, size_t body_pos, std::string_view loop_
     while (S.ctx().continue_stack.size() > cm) { E.patch_jmp(S.ctx().continue_stack.back(), ct); S.ctx().continue_stack.pop_back(); }
     if (IrEmitter::is_hw_slot(w_loop)) E.emit(OP_ADD_RI8, IrEmitter::slot_to_hw(w_loop), 1); else E.emit(OP_ADD_MEM_I8, w_loop, 1);
     E.emit(OP_CMP_JL, E.as_hw(Val{w_loop, false, 0}, 0), E.as_hw(Val{w_stop, false, 0}, 1), lb);
-    uint32_t el = static_cast<uint32_t>(S.lines().size());
-    E.patch_jmp(eg, el);
+    uint32_t el = static_cast<uint32_t>(S.lines().size()); E.patch_jmp(eg, el);
     while (S.ctx().break_stack.size() > bm) { E.patch_jmp(S.ctx().break_stack.back(), el); S.ctx().break_stack.pop_back(); }
 
     for (size_t r = 0; r < reductions.size(); ++r) {

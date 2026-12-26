@@ -1,6 +1,6 @@
 #pragma once
 #include "../core/mem.hpp"
-#include "../stencils/table.hpp"
+#include "../stencils/ops.hpp"
 #include "arena_pool.hpp"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -28,6 +28,23 @@ public:
 };
 
 class ExecutionEngine {
+    static size_t emit_xmm_save(uint8_t* dst, uint16_t mask, bool is_save) noexcept {
+        size_t n = 0; uint32_t nx = static_cast<uint32_t>(std::popcount(mask));
+        if (!nx) return 0;
+        uint32_t bytes = nx * 16;
+        if (is_save) { dst[n++]=0x48; dst[n++]=0x81; dst[n++]=0xEC; std::memcpy(dst+n, &bytes, 4); n += 4; }
+        uint32_t off = ABI_WIN64 ? 0x20 : 0;
+        for (uint8_t r = 6; r <= 15; ++r) if (mask & (1u << r)) {
+            dst[n++]=0xF3; dst[n++]=0x44; dst[n++]=0x0F; dst[n++]=is_save?0x7F:0x6F;
+            uint8_t mr = static_cast<uint8_t>(0x44 | ((r & 7) << 3));
+            if (off < 0x80) { dst[n++]=mr; dst[n++]=0x24; dst[n++]=static_cast<uint8_t>(off); }
+            else { dst[n++]=static_cast<uint8_t>(mr|0x40); dst[n++]=0x24; std::memcpy(dst+n,&off,4); n+=4; }
+            off += 16;
+        }
+        if (!is_save) { dst[n++]=0x48; dst[n++]=0x81; dst[n++]=0xC4; std::memcpy(dst+n, &bytes, 4); n += 4; }
+        return n;
+    }
+
 public:
     DualMappedArena     arena;
     FnSlotTable         fn_table;
@@ -50,56 +67,71 @@ public:
 
         const auto& program = fn.lines;
         struct JumpReloc { size_t patch_off, target_line; };
-        struct OOBStub   { bool is_set; size_t jae_off, resume_off; };
-        struct Div0Stub  { size_t jz_off, resume_off; };
+        struct StubReloc { uint8_t kind; size_t patch_off, resume_off; };
         thread_local std::vector<size_t>    line_offsets;
         thread_local std::vector<JumpReloc> pending_jumps;
-        thread_local std::vector<OOBStub>   oob_stubs;
-        thread_local std::vector<Div0Stub>  div0_stubs;
+        thread_local std::vector<StubReloc> stubs;
         line_offsets.assign(program.size() + 1, 0);
-        pending_jumps.clear(); oob_stubs.clear(); div0_stubs.clear();
+        pending_jumps.clear(); stubs.clear();
 
-        uint8_t k = 0;
-        bool has_calls = false, has_c_calls = false, uses_xmm = false;
-        size_t body_size = 0, num_chk = 0, num_div = 0;
+        uint8_t k = 0; uint16_t xmm_mask = 0;
+        bool has_calls = false, has_c_calls = false;
+        size_t body_size = 0, num_stubs = 0;
 
         for (const auto& line : program) {
+            uint8_t op_cur = 0;
             for (int i = 0; i < line.op_count; ++i) {
-                uint8_t op = line.opcodes[i];
-                const StencilEntry& st = STENCIL_TABLE[op];
+                const StencilEntry& st = STENCIL_TABLE[line.opcodes[i]];
                 body_size += st.length;
                 if (st.flags & SF_CALLS) {
                     has_calls = true;
-                    if (op != OP_CALL && op != OP_CALL_R1 && op != OP_CALL_SELF_R1 && op != OP_CALL_SELF_R1_0) {
-                        has_c_calls = true;
-                    }
+                    uint8_t op = line.opcodes[i];
+                    if (op != OP_CALL && op != OP_CALL_R1 && op != OP_CALL_SELF_R1 && op != OP_CALL_SELF_R1_0) has_c_calls = true;
                 }
-                if (st.flags & (SF_OOB_GET | SF_OOB_SET)) ++num_chk;
-                if (st.flags & SF_DIV0_CHK) ++num_div;
-                if (st.flags & SF_XMM) { uses_xmm = true; continue; }
+                if (st.flags & (SF_OOB_GET | SF_OOB_SET | SF_DIV0_CHK)) ++num_stubs;
                 for (int r = 0; r < st.reloc_count; ++r) {
                     const auto& rel = st.relocs[r];
+                    uint64_t reg = line.operands[op_cur + rel.operand_idx];
                     if (rel.kind >= PATCH_REX_R && rel.kind <= PATCH_OP_ADD_REG) {
-                        uint64_t reg = line.operands[rel.operand_idx];
-                        if (reg == 12 && k < 1) k = 1; else if (reg == 13 && k < 2) k = 2;
+                        if (st.flags & SF_XMM) {
+                            bool is_gp = (line.opcodes[i]==OP_XI2F_R && rel.operand_idx==1) ||
+                                         (line.opcodes[i]==OP_XF2I_R && rel.operand_idx==0) ||
+                                         (line.opcodes[i]==OP_X2GP   && rel.operand_idx==0) ||
+                                         (line.opcodes[i]==OP_GP2X   && rel.operand_idx==1) ||
+                                         ((line.opcodes[i]==OP_XSET_EQ||line.opcodes[i]==OP_XSET_NE||line.opcodes[i]==OP_XSET_LT||
+                                           line.opcodes[i]==OP_XSET_LE||line.opcodes[i]==OP_XSET_GT||line.opcodes[i]==OP_XSET_GE) && rel.operand_idx==0) ||
+                                         (line.opcodes[i]==OP_XARR_GET && rel.operand_idx>=1) ||
+                                         (line.opcodes[i]==OP_XARR_SET && rel.operand_idx<=1) ||
+                                         (line.opcodes[i]==OP_XRET_VAL) ? false : false;
+                            if (line.opcodes[i]==OP_XI2F_R && rel.operand_idx==1) is_gp=true;
+                            else if ((line.opcodes[i]==OP_XF2I_R||line.opcodes[i]==OP_X2GP) && rel.operand_idx==0) is_gp=true;
+                            else if (line.opcodes[i]==OP_GP2X && rel.operand_idx==1) is_gp=true;
+                            else if (line.opcodes[i]>=OP_XSET_EQ && line.opcodes[i]<=OP_XSET_GE && rel.operand_idx==0) is_gp=true;
+                            else if (line.opcodes[i]==OP_XARR_GET && rel.operand_idx>=1) is_gp=true;
+                            else if (line.opcodes[i]==OP_XARR_SET && rel.operand_idx<=1) is_gp=true;
+                            if (!is_gp && reg >= 6 && reg <= 15) { xmm_mask |= static_cast<uint16_t>(1u << reg); continue; }
+                            if (!is_gp) continue;
+                        }
+                        if      (reg == 12 && k < 1) k = 1; else if (reg == 13 && k < 2) k = 2;
                         else if (reg == 14 && k < 3) k = 3; else if (reg == 15 && k < 4) k = 4;
                         else if (reg == 5  && k < 5) k = 5; else if (reg == 6  && k < 6) k = 6;
                         else if (reg == 7  && k < 7) k = 7;
                     }
                 }
+                op_cur += st.reloc_count;
             }
         }
 
-        // Pure-JIT functions with even k (1,3,5,7 pushes incl. rbx) are already 16-byte aligned with 0 sub rsp
-        bool need_stack_pro = has_c_calls || (has_calls && (k & 1));
-        const uint8_t* pro_b = uses_xmm ? S_PROLOGUE_XMM : PROLOGUE_TABLE[need_stack_pro ? 1 : 0][k].bytes;
-        size_t         pro_l = uses_xmm ? sizeof(S_PROLOGUE_XMM) : PROLOGUE_TABLE[need_stack_pro ? 1 : 0][k].length;
-        const uint8_t* epi_b = uses_xmm ? S_EPILOGUE_XMM : EPILOGUE_TABLE[need_stack_pro ? 1 : 0][k].bytes;
-        size_t         epi_l = uses_xmm ? sizeof(S_EPILOGUE_XMM) : EPILOGUE_TABLE[need_stack_pro ? 1 : 0][k].length;
-        size_t arena_off = arena.allocate(pro_l + body_size + epi_l + 8 + num_chk * 64 + num_div * 48);
+        bool need_stack = has_c_calls || xmm_mask != 0 || (has_calls && (k & 1));
+        const auto& pro = PROLOGUE_TABLE[need_stack ? 1 : 0][k];
+        const auto& epi = EPILOGUE_TABLE[need_stack ? 1 : 0][k];
+        size_t xsave_est = static_cast<size_t>(std::popcount(xmm_mask)) * 10 + 16;
+        size_t arena_off = arena.allocate(pro.length + xsave_est + body_size + xsave_est + epi.length + 8 + num_stubs * 64);
         uint8_t* wh = arena.rw_ptr + arena_off;
         size_t wo = 0;
-        std::memcpy(wh, pro_b, pro_l); wo += pro_l;
+
+        std::memcpy(wh, pro.bytes, pro.length); wo += pro.length;
+        wo += emit_xmm_save(wh + wo, xmm_mask, true);
 
         for (size_t l_idx = 0; l_idx < program.size(); ++l_idx) {
             line_offsets[l_idx] = wo;
@@ -129,57 +161,39 @@ public:
                     case PATCH_META_BYTE1:     ps[0] = static_cast<uint8_t>((val >> 8) & 0xFF); break;
                     case PATCH_META_DISP32_HI: { int32_t d = static_cast<int32_t>((val >> 16) & 0xFFFF) * 8; std::memcpy(ps, &d, 4); break; }
                     case PATCH_REL32_JMP:      pending_jumps.push_back({ wo + rel.code_offset, static_cast<size_t>(val) }); break;
-                    case PATCH_SELF_REL32: {
-                        int32_t r32 = -static_cast<int32_t>(wo + rel.code_offset + 4);
-                        std::memcpy(ps, &r32, 4);
-                        break;
-                    }
+                    case PATCH_SELF_REL32:     { int32_t r32 = -static_cast<int32_t>(wo + rel.code_offset + 4); std::memcpy(ps, &r32, 4); break; }
                     default: break;
                     }
                 }
-                if (st.flags & SF_RET_VAL)       pending_jumps.push_back({ wo + 4, program.size() });
-                else if (st.flags & SF_RET_VOID) pending_jumps.push_back({ wo + 3, program.size() });
-                else if (st.flags & SF_XRET_VAL) pending_jumps.push_back({ wo + 6, program.size() });
-                else if (st.flags & SF_OOB_GET)  oob_stubs.push_back({ false, wo + 11, wo + 23 });
-                else if (st.flags & SF_OOB_SET)  oob_stubs.push_back({ true,  wo + 13, wo + 26 });
-                else if (st.flags & SF_DIV0_CHK) div0_stubs.push_back({ wo + 5, wo + 36 });
-                op_cur += st.reloc_count;
-                wo += st.length;
+                if (st.flags & (SF_RET_VAL | SF_RET_VOID | SF_XRET_VAL)) pending_jumps.push_back({ wo + st.stub_patch_off, program.size() });
+                else if (st.flags & SF_OOB_GET)  stubs.push_back({ 0, wo + st.stub_patch_off, wo + st.stub_resume_off });
+                else if (st.flags & SF_OOB_SET)  stubs.push_back({ 1, wo + st.stub_patch_off, wo + st.stub_resume_off });
+                else if (st.flags & SF_DIV0_CHK) stubs.push_back({ 2, wo + st.stub_patch_off, wo + st.stub_resume_off });
+                op_cur += st.reloc_count; wo += st.length;
             }
         }
 
         wh[wo++] = 0x31; wh[wo++] = 0xC0;
         line_offsets[program.size()] = wo;
-        std::memcpy(wh + wo, epi_b, epi_l); wo += epi_l;
+        wo += emit_xmm_save(wh + wo, xmm_mask, false);
+        std::memcpy(wh + wo, epi.bytes, epi.length); wo += epi.length;
 
-        auto emit_stub = [&](size_t patch_off, size_t resume_off, const uint8_t* code, size_t sz, size_t fn_off, uint64_t fn_addr) {
-            int32_t jrel = static_cast<int32_t>(wo) - static_cast<int32_t>(patch_off + 4);
-            std::memcpy(wh + patch_off, &jrel, 4);
-            std::memcpy(wh + wo, code, sz);
-            std::memcpy(wh + wo + fn_off, &fn_addr, 8);
-            size_t joff = wo + sz - 4;
-            int32_t rrel = static_cast<int32_t>(resume_off) - static_cast<int32_t>(joff + 4);
-            std::memcpy(wh + joff, &rrel, 4);
-            wo += sz;
+        const uint64_t stub_fns[3] = {
+            reinterpret_cast<uint64_t>(&gsl_bridge_arr_oob_get),
+            reinterpret_cast<uint64_t>(&gsl_bridge_arr_oob_set),
+            reinterpret_cast<uint64_t>(&gsl_bridge_div0)
         };
-
-#if defined(_WIN32)
-        static const uint8_t C_GET[]  = { 0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, 0x48,0x89,0xC1, 0x48,0xB8,0,0,0,0,0,0,0,0, 0x48,0x83,0xEC,0x20,0xFF,0xD0,0x48,0x83,0xC4,0x20, 0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58, 0xE9,0,0,0,0 };
-        static const uint8_t C_SET[]  = { 0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, 0x4C,0x8B,0x44,0x24,0x20, 0x48,0x89,0xC1, 0x48,0xB8,0,0,0,0,0,0,0,0, 0x48,0x83,0xEC,0x28,0xFF,0xD0,0x48,0x83,0xC4,0x28, 0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58, 0x48,0x83,0xC4,0x08, 0xE9,0,0,0,0 };
-        static const uint8_t C_DIV0[] = { 0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, 0x48,0xB8,0,0,0,0,0,0,0,0, 0x48,0x83,0xEC,0x20,0xFF,0xD0,0x48,0x83,0xC4,0x20, 0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58, 0x31,0xC0,0x31,0xD2, 0xE9,0,0,0,0 };
-        constexpr size_t O_GET = 13, O_SET = 18, O_DIV = 10;
-#else
-        static const uint8_t C_GET[]  = { 0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, 0x48,0x89,0xC7,0x48,0x89,0xD6, 0x48,0xB8,0,0,0,0,0,0,0,0, 0xFF,0xD0, 0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5F,0x5E, 0xE9,0,0,0,0 };
-        static const uint8_t C_SET[]  = { 0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, 0x48,0x89,0xC7,0x48,0x89,0xD6,0x48,0x8B,0x54,0x24,0x30, 0x48,0xB8,0,0,0,0,0,0,0,0, 0x48,0x83,0xEC,0x08,0xFF,0xD0,0x48,0x83,0xC4,0x08, 0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5F,0x5E, 0x48,0x83,0xC4,0x08, 0xE9,0,0,0,0 };
-        static const uint8_t C_DIV0[] = { 0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, 0x48,0xB8,0,0,0,0,0,0,0,0, 0xFF,0xD0, 0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5F,0x5E, 0x31,0xC0,0x31,0xD2, 0xE9,0,0,0,0 };
-        constexpr size_t O_GET = 18, O_SET = 23, O_DIV = 12;
-#endif
-        for (const auto& s : oob_stubs) {
-            if (!s.is_set) emit_stub(s.jae_off, s.resume_off, C_GET, sizeof(C_GET), O_GET, reinterpret_cast<uint64_t>(&gsl_bridge_arr_oob_get));
-            else           emit_stub(s.jae_off, s.resume_off, C_SET, sizeof(C_SET), O_SET, reinterpret_cast<uint64_t>(&gsl_bridge_arr_oob_set));
+        for (const auto& s : stubs) {
+            const auto& cs = COLD_STUBS[s.kind];
+            int32_t jrel = static_cast<int32_t>(wo) - static_cast<int32_t>(s.patch_off + 4);
+            std::memcpy(wh + s.patch_off, &jrel, 4);
+            std::memcpy(wh + wo, cs.bytes, cs.length);
+            std::memcpy(wh + wo + cs.fn_off, &stub_fns[s.kind], 8);
+            size_t joff = wo + cs.length - 4;
+            int32_t rrel = static_cast<int32_t>(s.resume_off) - static_cast<int32_t>(joff + 4);
+            std::memcpy(wh + joff, &rrel, 4);
+            wo += cs.length;
         }
-        for (const auto& d : div0_stubs) emit_stub(d.jz_off, d.resume_off, C_DIV0, sizeof(C_DIV0), O_DIV, reinterpret_cast<uint64_t>(&gsl_bridge_div0));
-
         for (const auto& j : pending_jumps) {
             int32_t rel = static_cast<int32_t>(line_offsets[j.target_line]) - static_cast<int32_t>(j.patch_off + 4);
             std::memcpy(wh + j.patch_off, &rel, 4);

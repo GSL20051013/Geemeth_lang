@@ -3,10 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <cstring>
 #include <mutex>
-#include <string>
-#include <thread>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -105,6 +102,7 @@ class WorkerPool {
     std::vector<int64_t>     per_thread_reds;
     std::mutex               mtx;
     std::condition_variable  cv;
+    std::once_flag           init_flag;
     uint64_t                 epoch{0};
     bool                     stop_all{false};
     std::atomic<bool>        active{false};
@@ -115,6 +113,26 @@ class WorkerPool {
     int64_t               job_stop{0}, job_grain{512}, job_num_caps{0}, job_num_reds{0};
     const int64_t*        job_caps{nullptr};
     uint64_t              job_float_mask{0};
+
+    void ensure_started() {
+        std::call_once(init_flag, [this]() {
+            unsigned hw = std::thread::hardware_concurrency();
+            size_t total = (hw > 1) ? std::min<size_t>(hw, 32) : 1;
+            thread_stacks.resize(total);
+            for (size_t i = 0; i < total; ++i) thread_stacks[i] = new int64_t[STACK_WORDS]();
+            per_thread_reds.resize(total * 32, 0);
+            for (size_t i = 1; i < total; ++i) {
+                threads.emplace_back([this, i]() {
+                    uint64_t seen = 0;
+                    while (true) {
+                        { std::unique_lock<std::mutex> lk(mtx); cv.wait(lk, [&]() { return stop_all || epoch != seen; }); if (stop_all) return; seen = epoch; }
+                        run_grains(i);
+                        workers_done.fetch_add(1, std::memory_order_release);
+                    }
+                });
+            }
+        });
+    }
 
     void run_grains(size_t tid) noexcept {
         int64_t* wctx = thread_stacks[tid];
@@ -129,37 +147,21 @@ class WorkerPool {
                 if ((job_float_mask >> r) & 1ULL) {
                     double cur_d = std::bit_cast<double>(local_acc[r]) + std::bit_cast<double>(wctx[2 + job_num_caps + r]);
                     local_acc[r] = std::bit_cast<int64_t>(cur_d);
-                } else {
-                    local_acc[r] += wctx[2 + job_num_caps + r];
-                }
+                } else local_acc[r] += wctx[2 + job_num_caps + r];
             }
         }
         if (job_num_reds > 0) std::memcpy(&per_thread_reds[tid * 32], local_acc, static_cast<size_t>(job_num_reds) * 8);
     }
 
 public:
-    WorkerPool() {
-        unsigned hw = std::thread::hardware_concurrency();
-        size_t total = (hw > 1) ? std::min<size_t>(hw, 32) : 1;
-        thread_stacks.resize(total);
-        for (size_t i = 0; i < total; ++i) thread_stacks[i] = new int64_t[STACK_WORDS]();
-        per_thread_reds.resize(total * 32, 0);
-        for (size_t i = 1; i < total; ++i) {
-            threads.emplace_back([this, i]() {
-                uint64_t seen = 0;
-                while (true) {
-                    { std::unique_lock<std::mutex> lk(mtx); cv.wait(lk, [&]() { return stop_all || epoch != seen; }); if (stop_all) return; seen = epoch; }
-                    run_grains(i);
-                    workers_done.fetch_add(1, std::memory_order_release);
-                }
-            });
-        }
-    }
+    WorkerPool() = default;
     ~WorkerPool() {
-        { std::lock_guard<std::mutex> lk(mtx); stop_all = true; ++epoch; }
-        cv.notify_all();
-        for (auto& th : threads) if (th.joinable()) th.join();
-        for (int64_t* p : thread_stacks) delete[] p;
+        if (!thread_stacks.empty()) {
+            { std::lock_guard<std::mutex> lk(mtx); stop_all = true; ++epoch; }
+            cv.notify_all();
+            for (auto& th : threads) if (th.joinable()) th.join();
+            for (int64_t* p : thread_stacks) delete[] p;
+        }
     }
 
     void parallel_for(int64_t* desc) noexcept {
@@ -175,17 +177,27 @@ public:
         while (!fn) { cpu_pause(); fn = fn_slot->load(std::memory_order_acquire); }
 
         int64_t total = stop - start;
-        if (total < 4096 || threads.empty() || active.exchange(true, std::memory_order_acquire)) {
-            alignas(64) int64_t seq[4096];
+        if (total < 16384 || active.exchange(true, std::memory_order_acquire)) {
+            alignas(64) int64_t seq[256];
             seq[0] = start; seq[1] = stop;
             if (num_caps > 0) std::memcpy(&seq[2], caps, static_cast<size_t>(num_caps) * 8);
             fn(seq);
             if (num_reds > 0) std::memcpy(red_out, &seq[2 + num_caps], static_cast<size_t>(num_reds) * 8);
             return;
         }
+        ensure_started();
+        if (threads.empty()) {
+            alignas(64) int64_t seq[256];
+            seq[0] = start; seq[1] = stop;
+            if (num_caps > 0) std::memcpy(&seq[2], caps, static_cast<size_t>(num_caps) * 8);
+            fn(seq);
+            if (num_reds > 0) std::memcpy(red_out, &seq[2 + num_caps], static_cast<size_t>(num_reds) * 8);
+            active.store(false, std::memory_order_release);
+            return;
+        }
         job_fn = fn; job_stop = stop; job_caps = caps; job_num_caps = num_caps; job_num_reds = num_reds; job_float_mask = fmask;
         size_t n_all = threads.size() + 1;
-        job_grain = std::clamp<int64_t>(total / static_cast<int64_t>(n_all * 32), 256, 65536);
+        job_grain = std::clamp<int64_t>(total / static_cast<int64_t>(n_all * 32), 512, 65536);
         job_next.store(start, std::memory_order_relaxed);
         workers_done.store(0, std::memory_order_relaxed);
         { std::lock_guard<std::mutex> lk(mtx); ++epoch; }
@@ -195,11 +207,8 @@ public:
         for (size_t t = 0; t < n_all; ++t) {
             const int64_t* ta = &per_thread_reds[t * 32];
             for (int64_t r = 0; r < num_reds; ++r) {
-                if ((fmask >> r) & 1ULL) {
-                    red_out[r] = std::bit_cast<int64_t>(std::bit_cast<double>(red_out[r]) + std::bit_cast<double>(ta[r]));
-                } else {
-                    red_out[r] += ta[r];
-                }
+                if ((fmask >> r) & 1ULL) red_out[r] = std::bit_cast<int64_t>(std::bit_cast<double>(red_out[r]) + std::bit_cast<double>(ta[r]));
+                else red_out[r] += ta[r];
             }
         }
         active.store(false, std::memory_order_release);

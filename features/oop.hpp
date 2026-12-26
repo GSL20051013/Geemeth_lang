@@ -5,7 +5,7 @@ namespace Geemeth {
 
 extern "C" {
 inline int64_t gsl_bridge_alloc_obj(int64_t slots) noexcept {
-    return reinterpret_cast<int64_t>(obj_alloc().alloc_obj(static_cast<size_t>(slots < 1 ? 1 : slots)));
+    return reinterpret_cast<int64_t>(alloc_obj_mem(static_cast<size_t>(slots < 1 ? 1 : slots)));
 }
 inline int64_t gsl_bridge_obj_get_dyn(int64_t obj, int64_t id) noexcept {
     if (!obj) return 0;
@@ -17,8 +17,7 @@ inline int64_t gsl_bridge_obj_set_dyn(int64_t obj, int64_t id, int64_t val) noex
     int64_t* mem = reinterpret_cast<int64_t*>(obj);
     auto* m = reinterpret_cast<FlatMap*>(mem[0]);
     if (!m) { m = dict_alloc().alloc_map(false); mem[0] = reinterpret_cast<int64_t>(m); }
-    m->set(static_cast<uint64_t>(id), static_cast<uint64_t>(val));
-    return val;
+    m->set(static_cast<uint64_t>(id), static_cast<uint64_t>(val)); return val;
 }
 } // extern "C"
 
@@ -29,25 +28,17 @@ inline int64_t attr_id(CompilerState& S, std::string_view n) {
     int64_t id = S.next_attr_id++; S.attr_ids[n] = id; return id;
 }
 
-inline Val bias_sub(IrEmitter& E, Val v, int64_t b) {
-    if (!b) return v;
-    if (v.is_const) return Val{0, true, v.imm - b, -1};
+inline Val bias_shift(IrEmitter& E, Val v, int64_t delta, ValType ty = TY_INT) {
+    if (!delta) { v.type = ty; return v; }
+    if (v.is_const) return Val{0, true, v.imm + delta, -1, ty};
     uint8_t d = E.alloc_temp(), vh = E.as_hw(v, 0), dh = E.dst_hw(d, 0);
     if (dh != vh) E.emit(OP_MOV_RR, dh, vh);
-    if (-b >= -128 && -b <= 127) E.emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(-b)));
-    else E.emit(OP_ADD_RI32, dh, static_cast<uint32_t>(static_cast<int32_t>(-b)));
-    E.commit_dst(d, dh); return Val{d, false, 0, -1};
-}
-
-inline Val bias_add(IrEmitter& E, Val v, int64_t b, ValType ty = TY_INT) {
-    if (!b) { v.type = ty; return v; }
-    if (v.is_const) return Val{0, true, v.imm + b, -1, ty};
-    uint8_t d = E.alloc_temp(), vh = E.as_hw(v, 0), dh = E.dst_hw(d, 0);
-    if (dh != vh) E.emit(OP_MOV_RR, dh, vh);
-    if (b >= -128 && b <= 127) E.emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(b)));
-    else E.emit(OP_ADD_RI32, dh, static_cast<uint32_t>(static_cast<int32_t>(b)));
+    if (delta >= -128 && delta <= 127) E.emit(OP_ADD_RI8, dh, static_cast<uint8_t>(static_cast<int8_t>(delta)));
+    else E.emit(OP_ADD_RI32, dh, static_cast<uint32_t>(static_cast<int32_t>(delta)));
     E.commit_dst(d, dh); return Val{d, false, 0, -1, ty};
 }
+inline Val bias_sub(IrEmitter& E, Val v, int64_t b) { return bias_shift(E, v, -b); }
+inline Val bias_add(IrEmitter& E, Val v, int64_t b, ValType ty = TY_INT) { return bias_shift(E, v, b, ty); }
 
 inline int64_t parse_sint(CompilerState& S) { bool n = S.match(Tok::Minus); int64_t v = S.advance().val; return n ? -v : v; }
 
@@ -145,11 +136,8 @@ inline Val instantiate(IrEmitter& E, int ci, const std::vector<Val>& pos, const 
     if (S.classes[ci].is_struct) {
         uint8_t base = S.ctx().next_obj_slot; S.ctx().next_obj_slot += std::max<uint8_t>(1, S.classes[ci].total_slots);
         uint8_t dst = (ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(), dh = E.dst_hw(dst, 0);
-        E.emit(OP_LEA_FRAME, dh, base); E.commit_dst(dst, dh);
-        obj = Val{dst, false, 0, ci, TY_INT};
-    } else {
-        obj = E.call_c1(&gsl_bridge_alloc_obj, Val{0, true, std::max<uint8_t>(1, S.classes[ci].total_slots)}, TY_INT, ts, false, ci);
-    }
+        E.emit(OP_LEA_FRAME, dh, base); E.commit_dst(dst, dh); obj = Val{dst, false, 0, ci, TY_INT};
+    } else obj = E.call_c1(&gsl_bridge_alloc_obj, Val{0, true, std::max<uint8_t>(1, S.classes[ci].total_slots)}, TY_INT, ts, false, ci);
     int im = S.classes[ci].find_method("__init__");
     if (im >= 0 && S.engine_ptr) {
         std::vector<Val> full{obj}; full.insert(full.end(), pos.begin(), pos.end());
@@ -177,8 +165,7 @@ inline Val get_attr(IrEmitter& E, Val obj, std::string_view mem, int ts = -1) {
 inline void set_attr(IrEmitter& E, Val obj, std::string_view mem, Val rhs) {
     auto& S = E.S;
     if (obj.cls_idx >= 0) {
-        auto& fld = get_or_add_field(S, obj.cls_idx, mem);
-        fld.val_type = rhs.type;
+        auto& fld = get_or_add_field(S, obj.cls_idx, mem); fld.val_type = rhs.type;
         Val bv = bias_sub(E, rhs, fld.bias); uint8_t ph = E.as_hw(obj, 0), vh = E.as_hw(bv, 1);
         if (fld.kind == FLD_BIT) { uint64_t m = fld.bit_cnt >= 64 ? ~0ULL : ((1ULL << fld.bit_cnt) - 1ULL); E.emit(OP_SET_BIT_CONST, ph, fld.slot_off, fld.bit_pos, m, vh); }
         else E.emit(OP_STORE_PTR_OFF, ph, fld.slot_off, vh);

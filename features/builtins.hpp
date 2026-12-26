@@ -1,8 +1,7 @@
 #pragma once
 #include "str.hpp"
 #include "list.hpp"
-#include "dict.hpp"
-#include "set.hpp"
+#include "dict_set.hpp"
 #include "file_io.hpp"
 #include "oop.hpp"
 #include <cmath>
@@ -11,38 +10,32 @@ namespace Geemeth {
 
 GSL_INLINE int64_t invoke_jit_n(int64_t fn_ref, int64_t a0, int64_t a1 = 0) noexcept {
     if (!fn_ref) return 0;
-    if (fn_ref & 1LL) {
-        using CFn1 = int64_t (*)(int64_t);
-        return reinterpret_cast<CFn1>(fn_ref & ~1LL)(a0);
-    }
+    if (fn_ref & 1LL) return reinterpret_cast<int64_t (*)(int64_t)>(fn_ref & ~1LL)(a0);
     auto* slot = reinterpret_cast<std::atomic<JITFunc>*>(fn_ref);
     JITFunc fn = slot->load(std::memory_order_acquire);
     while (!fn) { cpu_pause(); fn = slot->load(std::memory_order_acquire); }
     alignas(64) int64_t local_ctx[256] = {};
     local_ctx[0] = a0; local_ctx[1] = a1;
 #if defined(_WIN32)
-    using FnR1 = int64_t (*)(int64_t*, int64_t);
-    return reinterpret_cast<FnR1>(fn)(local_ctx, a0);
+    return reinterpret_cast<int64_t (*)(int64_t*, int64_t)>(fn)(local_ctx, a0);
 #else
-    using FnR1 = int64_t (*)(int64_t*, int64_t, int64_t);
-    return reinterpret_cast<FnR1>(fn)(local_ctx, 0, a0);
+    return reinterpret_cast<int64_t (*)(int64_t*, int64_t, int64_t)>(fn)(local_ctx, 0, a0);
 #endif
 }
 
 extern "C" {
-inline int64_t gsl_bridge_input() noexcept { int64_t v = reader().read_int64(); g_compute_start_ns = now_ns(); return v; }
-inline int64_t gsl_bridge_input_f64() noexcept { double v = reader().read_f64(); g_compute_start_ns = now_ns(); return std::bit_cast<int64_t>(v); }
+inline int64_t gsl_bridge_input() noexcept     { int64_t v = reader().read_int64(); g_compute_start_ns = now_ns(); return v; }
+inline int64_t gsl_bridge_input_f64() noexcept { double v = reader().read_f64();    g_compute_start_ns = now_ns(); return std::bit_cast<int64_t>(v); }
 inline int64_t gsl_bridge_input_str() noexcept { std::string s = reader().read_line(); g_compute_start_ns = now_ns(); return alloc_str_bytes(s.data(), static_cast<int64_t>(s.size())); }
-inline void gsl_bridge_print_i64(int64_t v) noexcept { writer().write_i64(v); }
-inline void gsl_bridge_print_f64(int64_t b) noexcept { writer().write_f64(std::bit_cast<double>(b)); }
+inline void gsl_bridge_print_i64(int64_t v) noexcept  { writer().write_i64(v); }
+inline void gsl_bridge_print_f64(int64_t b) noexcept  { writer().write_f64(std::bit_cast<double>(b)); }
 inline void gsl_bridge_print_bool(int64_t v) noexcept { writer().write_str(v ? "True" : "False"); }
-inline void gsl_bridge_print_none() noexcept { writer().write_str("None"); }
-inline void gsl_bridge_print_sp() noexcept { writer().put_char(' '); }
-inline void gsl_bridge_print_nl() noexcept { writer().put_nl(); writer().flush(); }
+inline void gsl_bridge_print_none() noexcept          { writer().write_str("None"); }
+inline void gsl_bridge_print_sp() noexcept            { writer().put_char(' '); }
+inline void gsl_bridge_print_nl() noexcept            { writer().put_nl(); writer().flush(); }
 
 inline int64_t gsl_bridge_ipow(int64_t b, int64_t e) noexcept {
-    if (e < 0) return 0; int64_t r = 1;
-    while (e > 0) { if (e & 1) r *= b; e >>= 1; if (e > 0) b *= b; } return r;
+    if (e < 0) return 0; int64_t r = 1; while (e > 0) { if (e & 1) r *= b; e >>= 1; if (e > 0) b *= b; } return r;
 }
 inline int64_t gsl_bridge_ipow_mod(int64_t base, int64_t exp, int64_t mod) noexcept {
     if (mod == 0) return gsl_bridge_div0(); if (exp < 0 || mod == 1) return 0;
@@ -52,16 +45,17 @@ inline int64_t gsl_bridge_ipow_mod(int64_t base, int64_t exp, int64_t mod) noexc
 #if defined(__SIZEOF_INT128__) && !defined(__INTELLISENSE__)
         return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * c) % m);
 #else
-        uint64_t res = 0; a %= m;
-        while (c > 0) { if (c & 1) res = (res + a) % m; a = (a << 1) % m; c >>= 1; } return res;
+        uint64_t res = 0; a %= m; while (c > 0) { if (c & 1) res = (res + a) % m; a = (a << 1) % m; c >>= 1; } return res;
 #endif
     };
     while (e > 0) { if (e & 1) r = mm(r, b); e >>= 1; if (e > 0) b = mm(b, b); }
     return static_cast<int64_t>(r);
 }
-inline int64_t gsl_bridge_pow_f64(int64_t a, int64_t b) noexcept { return std::bit_cast<int64_t>(std::pow(std::bit_cast<double>(a), std::bit_cast<double>(b))); }
 inline int64_t gsl_bridge_f64_round(int64_t b) noexcept { return static_cast<int64_t>(std::llround(std::bit_cast<double>(b))); }
-inline int64_t gsl_bridge_builtin_fabs(int64_t b) noexcept { return std::bit_cast<int64_t>(std::fabs(std::bit_cast<double>(b))); }
+inline double  gsl_bridge_round_n(double x, double nd) noexcept {
+    double p = std::pow(10.0, static_cast<double>(std::llround(nd)));
+    return (p == 0.0) ? x : (std::round(x * p) / p);
+}
 inline int64_t gsl_bridge_py_floordiv(int64_t a, int64_t b) noexcept {
     if (GSL_UNLIKELY(b == 0)) return gsl_bridge_div0();
     int64_t q = a / b, r = a % b; if (r != 0 && ((r ^ b) < 0)) --q; return q;
@@ -77,50 +71,36 @@ inline int64_t gsl_bridge_i64_to_base(int64_t v, int64_t base) noexcept {
     return alloc_str_bytes(buf, ep - buf);
 }
 inline int64_t gsl_bridge_divmod_tup(int64_t a, int64_t b) noexcept {
-    int64_t* pair = new int64_t[8]();
-    pair[0] = gsl_bridge_py_floordiv(a, b); pair[1] = gsl_bridge_py_mod(a, b);
+    int64_t* pair = new int64_t[8](); pair[0] = gsl_bridge_py_floordiv(a, b); pair[1] = gsl_bridge_py_mod(a, b);
     return reinterpret_cast<int64_t>(list_alloc().alloc_list(2, 8, pair, TY_INT, 1));
 }
-inline int64_t gsl_bridge_list_reversed(int64_t ptr) noexcept {
-    int64_t cp = gsl_bridge_list_copy(ptr);
-    gsl_bridge_list_reverse(cp);
-    return cp;
-}
-inline int64_t gsl_bridge_str_reversed(int64_t ptr) noexcept {
-    auto s = sv_from_str(ptr); std::string r(s.rbegin(), s.rend());
-    return alloc_str_bytes(r.data(), static_cast<int64_t>(r.size()));
-}
+inline int64_t gsl_bridge_list_reversed(int64_t ptr) noexcept { int64_t cp = gsl_bridge_list_copy(ptr); gsl_bridge_list_reverse(cp); return cp; }
+inline int64_t gsl_bridge_str_reversed(int64_t ptr) noexcept { auto s = sv_from_str(ptr); std::string r(s.rbegin(), s.rend()); return alloc_str_bytes(r.data(), static_cast<int64_t>(r.size())); }
 inline int64_t gsl_bridge_zip2(int64_t ap, int64_t bp) noexcept {
     auto* a = reinterpret_cast<ListObj*>(ap), *b = reinterpret_cast<ListObj*>(bp);
     int64_t n = (a && b) ? std::min(a->len, b->len) : 0, cap = std::max<int64_t>(8, n);
     int64_t* buf = new int64_t[static_cast<size_t>(cap)]();
     for (int64_t i = 0; i < n; ++i) {
-        int64_t* pr = new int64_t[8]();
-        pr[0] = a->data[i]; pr[1] = b->data[i];
+        int64_t* pr = new int64_t[8](); pr[0] = a->data[i]; pr[1] = b->data[i];
         buf[i] = reinterpret_cast<int64_t>(list_alloc().alloc_list(2, 8, pr, a->elem_type, 1));
     }
     return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, buf, TY_LIST));
 }
 inline int64_t gsl_bridge_enumerate_list(int64_t lp, int64_t start) noexcept {
-    auto* l = reinterpret_cast<ListObj*>(lp);
-    int64_t n = l ? l->len : 0, cap = std::max<int64_t>(8, n);
+    auto* l = reinterpret_cast<ListObj*>(lp); int64_t n = l ? l->len : 0, cap = std::max<int64_t>(8, n);
     int64_t* buf = new int64_t[static_cast<size_t>(cap)]();
     for (int64_t i = 0; i < n; ++i) {
-        int64_t* pr = new int64_t[8]();
-        pr[0] = start + i; pr[1] = l->data[i];
+        int64_t* pr = new int64_t[8](); pr[0] = start + i; pr[1] = l->data[i];
         buf[i] = reinterpret_cast<int64_t>(list_alloc().alloc_list(2, 8, pr, TY_INT, 1));
     }
     return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, buf, TY_LIST));
 }
 inline int64_t gsl_bridge_range_list(int64_t st, int64_t sp, int64_t step) noexcept {
-    if (step == 0) { gsl_bridge_div0(); return gsl_bridge_alloc_list(0, 0); }
-    std::vector<int64_t> tmp;
-    if (step > 0) { for (int64_t i = st; i < sp; i += step) tmp.push_back(i); }
-    else          { for (int64_t i = st; i > sp; i += step) tmp.push_back(i); }
-    int64_t n = static_cast<int64_t>(tmp.size()), cap = std::max<int64_t>(8, n);
-    int64_t* buf = new int64_t[static_cast<size_t>(cap)]();
-    if (n > 0) std::memcpy(buf, tmp.data(), static_cast<size_t>(n) * 8);
-    return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, buf));
+    if (!step) { gsl_bridge_div0(); return gsl_bridge_alloc_list(0, 0); }
+    ListBuilder lb(16);
+    if (step > 0) { for (int64_t i = st; i < sp; i += step) lb.push(i); }
+    else          { for (int64_t i = st; i > sp; i += step) lb.push(i); }
+    return lb.finish(TY_INT);
 }
 inline int64_t gsl_bridge_map_fn(int64_t fn_ref, int64_t lp) noexcept {
     auto* l = reinterpret_cast<ListObj*>(lp); int64_t n = l ? l->len : 0, cap = std::max<int64_t>(8, n);
@@ -146,24 +126,14 @@ inline int64_t gsl_bridge_list_sorted_key(int64_t lp, int64_t fn_ref, int64_t re
     }
     return reinterpret_cast<int64_t>(list_alloc().alloc_list(n, cap, buf, l ? l->elem_type : TY_INT));
 }
-inline int64_t gsl_bridge_list_to_tuple(int64_t lp) noexcept {
-    int64_t cp = gsl_bridge_list_copy(lp);
-    if (auto* l = reinterpret_cast<ListObj*>(cp)) l->is_tuple = 1;
-    return cp;
-}
-inline int64_t gsl_bridge_repr_str(int64_t ptr) noexcept {
-    auto s = sv_from_str(ptr); std::string out; out.reserve(s.size() + 2);
-    out.push_back('\''); out.append(s); out.push_back('\'');
-    return alloc_str_bytes(out.data(), static_cast<int64_t>(out.size()));
-}
+inline int64_t gsl_bridge_list_to_tuple(int64_t lp) noexcept { int64_t cp = gsl_bridge_list_copy(lp); if (auto* l = reinterpret_cast<ListObj*>(cp)) l->is_tuple = 1; return cp; }
+inline int64_t gsl_bridge_repr_str(int64_t ptr) noexcept { auto s = sv_from_str(ptr); std::string out; out.reserve(s.size() + 2); out.push_back('\''); out.append(s); out.push_back('\''); return alloc_str_bytes(out.data(), static_cast<int64_t>(out.size())); }
 } // extern "C"
 
 namespace BuiltinsFeature {
 
 inline void compile_print(IrEmitter& E) {
     auto& S = E.S; S.match(Tok::LParen); bool first = true; std::string end_s = "\n", sep_s = " ";
-    std::vector<Val> items;
-    // Pre-scan simple kw args like sep=, end=, flush=
     while (S.peek().type != Tok::RParen && S.peek().type != Tok::Eof) {
         if (S.peek().type == Tok::Ident && (S.peek().text=="end"||S.peek().text=="sep"||S.peek().text=="flush"||S.peek().text=="file") && S.peek(1).type == Tok::Assign) {
             std::string_view kw = S.advance().text; S.advance();
@@ -204,9 +174,7 @@ inline void compile_print(IrEmitter& E) {
 }
 
 inline void emit_prompt(IrEmitter& E) {
-    if (E.S.peek().type == Tok::StrLit) {
-        E.emit(OP_PRINT_STR, reinterpret_cast<uint64_t>(E.intern_str(E.S.advance().text)), reinterpret_cast<uint64_t>(&gsl_bridge_print_str));
-    }
+    if (E.S.peek().type == Tok::StrLit) E.emit(OP_PRINT_STR, reinterpret_cast<uint64_t>(E.intern_str(E.S.advance().text)), reinterpret_cast<uint64_t>(&gsl_bridge_print_str));
 }
 
 inline Val compile_len(IrEmitter& E, int ts = -1) {
@@ -231,9 +199,7 @@ inline Val compile_int_cast(IrEmitter& E, int ts = -1) {
     auto& S = E.S; S.match(Tok::LParen);
     if (S.match(Tok::RParen)) return Val{0, true, 0, -1, TY_INT, true};
     if (S.match(Tok::Input)) { S.match(Tok::LParen); emit_prompt(E); S.match(Tok::RParen); S.match(Tok::RParen); return E.call_c0(&gsl_bridge_input, TY_INT, ts); }
-    Val in = S.cb_expr(S, ts, false);
-    if (S.match(Tok::Comma)) { S.cb_expr(S, -1, false); } // ignore optional base for now or extend later
-    S.match(Tok::RParen);
+    Val in = S.cb_expr(S, ts, false); if (S.match(Tok::Comma)) S.cb_expr(S, -1, false); S.match(Tok::RParen);
     if (in.type == TY_STR)  return E.call_c1(&gsl_bridge_str_to_i64, in, TY_INT, ts);
     if (in.type == TY_STR8) return E.call_c1(&gsl_bridge_str8_to_i64, in, TY_INT, ts);
     if (in.type == TY_FLOAT) {
@@ -249,16 +215,14 @@ inline Val compile_float_cast(IrEmitter& E, int ts = -1, bool tx = false) {
     if (S.match(Tok::RParen)) return Val{0, true, 0, -1, TY_FLOAT};
     if (S.match(Tok::Input)) { S.match(Tok::LParen); emit_prompt(E); S.match(Tok::RParen); S.match(Tok::RParen); return E.call_f0(&gsl_bridge_input_f64, ts, tx); }
     Val in = S.cb_expr(S, ts, tx); S.match(Tok::RParen);
-    if (in.type == TY_STR || in.type == TY_STR8) return E.call_f1(in.type == TY_STR ? reinterpret_cast<int64_t(*)(int64_t)>(&gsl_bridge_str_to_f64) : reinterpret_cast<int64_t(*)(int64_t)>(&gsl_bridge_str8_to_f64), in, ts, tx);
+    if (in.type == TY_STR || in.type == TY_STR8)
+        return E.call_f1(in.type == TY_STR ? reinterpret_cast<int64_t(*)(int64_t)>(&gsl_bridge_str_to_f64) : reinterpret_cast<int64_t(*)(int64_t)>(&gsl_bridge_str8_to_f64), in, ts, tx);
     return E.promote_float(in);
 }
 
 inline bool try_call(IrEmitter& E, std::string_view name, const std::vector<Val>& a,
                      const std::vector<std::pair<std::string, Val>>& kw, int ts, bool tx, Val& out) {
-    auto get_kw = [&](std::string_view k, Val def) -> Val {
-        for (const auto& [kn, kv] : kw) if (kn == k) return kv;
-        return def;
-    };
+    auto get_kw = [&](std::string_view k, Val def) -> Val { for (const auto& [kn, kv] : kw) if (kn == k) return kv; return def; };
     if (name == "sqrt" && a.size() == 1) {
         Val fx = E.promote_float(a[0]);
         if (fx.is_const) { out = Val{0, true, std::bit_cast<int64_t>(std::sqrt(std::bit_cast<double>(fx.imm))), -1, TY_FLOAT}; return true; }
@@ -269,14 +233,14 @@ inline bool try_call(IrEmitter& E, std::string_view name, const std::vector<Val>
     if (name == "pow" && a.size() == 2) {
         Val fa = E.promote_float(a[0]), fb = E.promote_float(a[1]);
         if (fa.is_const && fb.is_const) { out = Val{0, true, std::bit_cast<int64_t>(std::pow(std::bit_cast<double>(fa.imm), std::bit_cast<double>(fb.imm))), -1, TY_FLOAT}; return true; }
-        out = E.call_f2(&gsl_bridge_pow_f64, fa, fb, ts, tx); return true;
+        out = E.call_f2(static_cast<double(*)(double,double)>(&std::pow), fa, fb, ts, tx); return true;
     }
     if (name == "divmod" && a.size() >= 2) { out = E.call_c2(&gsl_bridge_divmod_tup, a[0], a[1], TY_LIST, ts); return true; }
     if (name == "abs" && a.size() == 1) {
         if (OopFeature::try_unary(E, a[0], "__abs__", ts, tx, out)) return true;
         if (a[0].type == TY_FLOAT) {
             out = a[0].is_const ? Val{0, true, std::bit_cast<int64_t>(std::fabs(std::bit_cast<double>(a[0].imm))), -1, TY_FLOAT}
-                                : E.call_f1(&gsl_bridge_builtin_fabs, a[0], ts, tx);
+                                : E.call_f1(static_cast<double(*)(double)>(&std::fabs), a[0], ts, tx);
             return true;
         }
         if (a[0].is_const) { out = Val{0, true, a[0].imm < 0 ? -a[0].imm : a[0].imm, -1, TY_INT, true}; return true; }
@@ -285,24 +249,28 @@ inline bool try_call(IrEmitter& E, std::string_view name, const std::vector<Val>
         uint32_t jge = E.emit(OP_CMP_RI_JGE, dh, 0, 0); E.emit(OP_NEG_R, dh, dh); E.patch_jmp(jge, static_cast<uint32_t>(E.S.lines().size()));
         E.commit_dst(dst, dh); out = Val{dst, false, 0, -1, TY_INT}; return true;
     }
-    if (name == "round" && !a.empty()) { out = (a[0].type == TY_FLOAT) ? E.call_c1(&gsl_bridge_f64_round, a[0], TY_INT, ts) : a[0]; return true; }
+    if (name == "round" && !a.empty()) {
+        if (a.size() >= 2) { out = E.call_f2(&gsl_bridge_round_n, a[0], a[1], ts, tx); return true; }
+        out = (a[0].type == TY_FLOAT) ? E.call_c1(&gsl_bridge_f64_round, a[0], TY_INT, ts) : a[0]; return true;
+    }
     if (name == "sum" && !a.empty()) { out = E.call_c1(&gsl_bridge_list_sum, a[0], TY_INT, ts); return true; }
     if ((name == "min" || name == "max") && !a.empty()) {
         bool mn = (name == "min");
         if (a.size() == 1 && a[0].type == TY_LIST) { out = E.call_c1(mn ? &gsl_bridge_list_min : &gsl_bridge_list_max, a[0], TY_INT, ts); return true; }
-        uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(); E.store_val(dst, a[0]);
+        uint8_t acc = E.alloc_hidden(); E.store_val(acc, a[0]);
         for (size_t i = 1; i < a.size(); ++i) {
-            uint32_t sk = E.emit(mn ? OP_CMP_JL : OP_CMP_JG, E.as_hw(Val{dst, false, 0}, 0), E.as_hw(a[i], 1), 0);
-            E.store_val(dst, a[i]); E.patch_jmp(sk, static_cast<uint32_t>(E.S.lines().size()));
+            uint32_t sk = E.emit(mn ? OP_CMP_JL : OP_CMP_JG, E.as_hw(Val{acc, false, 0}, 0), E.as_hw(a[i], 1), 0);
+            E.store_val(acc, a[i]); E.patch_jmp(sk, static_cast<uint32_t>(E.S.lines().size()));
         }
+        uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp();
+        E.store_val(dst, Val{acc, false, 0}); E.free_hidden(acc);
         out = Val{dst, false, 0, -1, a[0].type}; return true;
     }
     if ((name == "any" || name == "all") && a.size() == 1) { out = E.call_c1(name == "any" ? &gsl_bridge_list_any : &gsl_bridge_list_all, a[0], TY_BOOL, ts, true); return true; }
     if (name == "sorted" && !a.empty()) {
-        Val rev = get_kw("reverse", a.size() >= 2 ? a[1] : Val{0, true, 0});
-        Val key_fn = get_kw("key", Val{0, true, 0});
-        if (!key_fn.is_const || key_fn.imm != 0) out = E.call_c3(&gsl_bridge_list_sorted_key, a[0], key_fn, rev, TY_LIST, ts);
-        else out = E.call_c2(&gsl_bridge_list_sorted, a[0], rev, TY_LIST, ts);
+        Val rev = get_kw("reverse", a.size() >= 2 ? a[1] : Val{0, true, 0}), key_fn = get_kw("key", Val{0, true, 0});
+        out = (!key_fn.is_const || key_fn.imm != 0) ? E.call_c3(&gsl_bridge_list_sorted_key, a[0], key_fn, rev, TY_LIST, ts)
+                                                    : E.call_c2(&gsl_bridge_list_sorted, a[0], rev, TY_LIST, ts);
         return true;
     }
     if (name == "reversed" && a.size() == 1) {
@@ -311,8 +279,7 @@ inline bool try_call(IrEmitter& E, std::string_view name, const std::vector<Val>
     }
     if (name == "zip" && a.size() >= 2) { out = E.call_c2(&gsl_bridge_zip2, a[0], a[1], TY_LIST, ts); return true; }
     if (name == "enumerate" && !a.empty()) {
-        Val st = get_kw("start", a.size() >= 2 ? a[1] : Val{0, true, 0});
-        Val lst = a[0];
+        Val st = get_kw("start", a.size() >= 2 ? a[1] : Val{0, true, 0}), lst = a[0];
         if (lst.type == TY_STR) lst = E.call_c1(&gsl_bridge_str_chars, lst, TY_LIST);
         else if (lst.type == TY_STR8) lst = E.call_c1(&gsl_bridge_str8_chars, lst, TY_LIST);
         out = E.call_c2(&gsl_bridge_enumerate_list, lst, st, TY_LIST, ts); return true;
@@ -362,38 +329,30 @@ inline bool try_call(IrEmitter& E, std::string_view name, const std::vector<Val>
         out = StrFeature::literal(E, tname, ts); return true;
     }
     if (name == "isinstance" && a.size() >= 2) {
-        int64_t expected_tag = a[1].is_const ? a[1].imm : -1;
-        bool match = false;
+        int64_t expected_tag = a[1].is_const ? a[1].imm : -1; bool match = false;
         if (expected_tag >= 0 && expected_tag < 100) {
             ValType vt = a[0].type;
             if (expected_tag == TY_STR) match = (vt == TY_STR || vt == TY_STR8);
             else if (expected_tag == TY_INT) match = (vt == TY_INT || vt == TY_BOOL) && a[0].cls_idx < 0;
             else match = (vt == static_cast<ValType>(expected_tag));
         } else if (expected_tag >= 100 && a[0].cls_idx >= 0) {
-            int target_cls = static_cast<int>(expected_tag - 100);
-            int cur_c = a[0].cls_idx;
+            int target_cls = static_cast<int>(expected_tag - 100), cur_c = a[0].cls_idx;
             while (cur_c >= 0) { if (cur_c == target_cls) { match = true; break; } cur_c = E.S.classes[cur_c].parent_cls; }
         }
         out = Val{0, true, match ? 1 : 0, -1, TY_BOOL, true}; return true;
     }
-    if (name == "hasattr" && a.size() >= 2 && a[1].is_const) {
-        std::string_view attr;
-        char b8[9] = {};
-        if (a[1].type == TY_STR8) { std::memcpy(b8, &a[1].imm, 8); attr = std::string_view(b8); }
-        bool has = (a[0].cls_idx >= 0) && (E.S.classes[a[0].cls_idx].find_field(attr) >= 0 || E.S.classes[a[0].cls_idx].find_method(attr) >= 0);
-        out = Val{0, true, has ? 1 : 0, -1, TY_BOOL, true}; return true;
-    }
-    if (name == "getattr" && a.size() >= 2 && a[1].is_const) {
+    if ((name == "hasattr" || name == "getattr" || name == "setattr") && a.size() >= 2 && a[1].is_const) {
         std::string_view attr; char b8[9] = {};
         if (a[1].type == TY_STR8) { std::memcpy(b8, &a[1].imm, 8); attr = std::string_view(b8); }
-        if (a[0].cls_idx >= 0 && E.S.classes[a[0].cls_idx].find_field(attr) >= 0) { out = OopFeature::get_attr(E, a[0], attr, ts); return true; }
-        out = a.size() >= 3 ? a[2] : Val{0, true, 0}; return true;
-    }
-    if (name == "setattr" && a.size() >= 3 && a[1].is_const) {
-        std::string_view attr; char b8[9] = {};
-        if (a[1].type == TY_STR8) { std::memcpy(b8, &a[1].imm, 8); attr = std::string_view(b8); }
-        OopFeature::set_attr(E, a[0], attr, a[2]);
-        out = Val{0, true, 0, -1, TY_NONE, true}; return true;
+        if (name == "hasattr") {
+            bool has = (a[0].cls_idx >= 0) && (E.S.classes[a[0].cls_idx].find_field(attr) >= 0 || E.S.classes[a[0].cls_idx].find_method(attr) >= 0);
+            out = Val{0, true, has ? 1 : 0, -1, TY_BOOL, true}; return true;
+        }
+        if (name == "getattr") {
+            if (a[0].cls_idx >= 0 && E.S.classes[a[0].cls_idx].find_field(attr) >= 0) { out = OopFeature::get_attr(E, a[0], attr, ts); return true; }
+            out = a.size() >= 3 ? a[2] : Val{0, true, 0}; return true;
+        }
+        if (a.size() >= 3) { OopFeature::set_attr(E, a[0], attr, a[2]); out = Val{0, true, 0, -1, TY_NONE, true}; return true; }
     }
     if (name == "bool" && a.size() == 1) {
         if (OopFeature::try_unary(E, a[0], "__bool__", ts, false, out) || OopFeature::try_unary(E, a[0], "__len__", ts, false, out)) { out.type = TY_BOOL; return true; }

@@ -1,4 +1,3 @@
-// === libs/random.hpp ===
 #pragma once
 #include "registry.hpp"
 
@@ -6,9 +5,9 @@ namespace Geemeth {
 inline uint64_t& rng_state() noexcept { thread_local uint64_t s = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())); return s; }
 GSL_INLINE uint64_t next_rand_u64() noexcept { uint64_t& x = rng_state(); x ^= x >> 12; x ^= x << 25; x ^= x >> 27; return x * 0x2545F4914F6CDD1DULL; }
 extern "C" {
-inline void gsl_bridge_rand_seed(int64_t s) noexcept { rng_state() = s ? static_cast<uint64_t>(s) : 0x9e3779b97f4a7c15ULL; }
+inline void    gsl_bridge_rand_seed(int64_t s) noexcept { rng_state() = s ? static_cast<uint64_t>(s) : 0x9e3779b97f4a7c15ULL; }
 inline int64_t gsl_bridge_rand_f64() noexcept { return std::bit_cast<int64_t>(static_cast<double>(next_rand_u64() >> 11) * (1.0 / 9007199254740992.0)); }
-inline int64_t gsl_bridge_rand_uniform(int64_t ab, int64_t bb) noexcept { double a = std::bit_cast<double>(ab), b = std::bit_cast<double>(bb); return std::bit_cast<int64_t>(a + (b - a) * (static_cast<double>(next_rand_u64() >> 11) * (1.0 / 9007199254740992.0))); }
+inline double  gsl_bridge_rand_uniform(double a, double b) noexcept { return a + (b - a) * (static_cast<double>(next_rand_u64() >> 11) * (1.0 / 9007199254740992.0)); }
 inline int64_t gsl_bridge_randint(int64_t a, int64_t b) noexcept { return b <= a ? a : a + static_cast<int64_t>(next_rand_u64() % (static_cast<uint64_t>(b - a) + 1ULL)); }
 inline int64_t gsl_bridge_randrange(int64_t a, int64_t b) noexcept { return b <= a ? a : a + static_cast<int64_t>(next_rand_u64() % static_cast<uint64_t>(b - a)); }
 inline int64_t gsl_bridge_rand_choice(int64_t lp) noexcept { auto* l = reinterpret_cast<ListObj*>(lp); return (!l || l->len <= 0) ? 0 : l->data[next_rand_u64() % static_cast<uint64_t>(l->len)]; }
@@ -30,6 +29,6 @@ inline Val emit_call(IrEmitter& E, std::string_view fn, const std::vector<Val>& 
     if (fn == "seed" && !a.empty()) return E.call_v1(&gsl_bridge_rand_seed, a[0]);
     return Val{0, true, 0};
 }
-inline const bool REG = NativeLibRegistry::reg({"random", SYMS, sizeof(SYMS)/sizeof(SYMS[0]), &get_const, &emit_call});
+GSL_REG_LIB("random", nullptr)
 }
 }

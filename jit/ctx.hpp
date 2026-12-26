@@ -3,6 +3,7 @@
 #include "../frontend/lexer.hpp"
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <utility>
 
 namespace Geemeth {
@@ -52,6 +53,9 @@ struct FuncContext {
     int32_t try_depth{0};
     std::vector<std::vector<uint32_t>> try_fail_jmps;
     StrFlatSet global_vars;
+    ValType inferred_ret_type{TY_NONE};
+    int     inferred_ret_cls{-1};
+    bool    has_return{false};
 };
 
 struct CompilerState {
@@ -89,7 +93,6 @@ struct CompilerState {
     int64_t  (*cb_dict_to_str)(int64_t){nullptr};
     int64_t  (*cb_list_to_str)(int64_t){nullptr};
     int64_t  (*cb_set_to_str)(int64_t){nullptr};
-    size_t   lambda_counter{0};
     std::vector<std::string> pkg_dir_stack;
 
     ~CompilerState() { for (char* p : string_arena) delete[] p; for (int64_t* mf : module_frames) delete[] mf; }
@@ -198,9 +201,7 @@ struct IrEmitter {
             else if (v.type != TY_FLOAT) emit(OP_XI2F_R, dst, as_hw(v, 0));
             else if (v.is_xmm) { if (v.slot != dst) emit(OP_XMOV_RR, dst, v.slot); }
             else emit(OP_XLOAD_MEM, dst, v.slot);
-        } else {
-            emit(OP_XSTORE_MEM, dst, as_xmm(v, 0));
-        }
+        } else emit(OP_XSTORE_MEM, dst, as_xmm(v, 0));
     }
 
     void warn_undef(std::string_view name) {
@@ -216,75 +217,68 @@ struct IrEmitter {
         return Val{xr, false, 0, -1, TY_FLOAT, false, true};
     }
 
-    template <typename Fn>
-    Val call_c0(Fn fn, ValType rty, int target_slot = -1, bool u31 = false) {
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
+    template <typename Fn, typename... Args>
+    Val call_c(Fn fn, ValType rty, int ts, bool u31, int rcls, Args... args) {
+        uint8_t dst = (ts >= 0) ? static_cast<uint8_t>(ts) : alloc_temp();
         uint8_t dh = dst_hw(dst, 0);
-        emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(fn), dh);
-        commit_dst(dst, dh);
-        return Val{dst, false, 0, -1, rty, u31};
-    }
-    template <typename Fn>
-    Val call_c1(Fn fn, Val a0, ValType rty, int target_slot = -1, bool u31 = false, int rcls = -1) {
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-        uint8_t dh = dst_hw(dst, 0), ah = as_hw(a0, 1);
-        emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(fn));
+        if constexpr (sizeof...(Args) == 0) {
+            emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(fn), dh);
+        } else if constexpr (sizeof...(Args) == 1) {
+            emit(OP_CALL_I64_1, dh, as_hw(args..., 1), reinterpret_cast<uint64_t>(fn));
+        } else if constexpr (sizeof...(Args) == 2) {
+            Val av[2] = { args... };
+            emit(OP_CALL_I64_2, dh, as_hw(av[0], 1), as_hw(av[1], 2), reinterpret_cast<uint64_t>(fn));
+        } else if constexpr (sizeof...(Args) == 3) {
+            Val vals[3] = { args... }; uint8_t regs[3] = { 255, 255, 255 };
+            for (int i = 0; i < 3; ++i)
+                if (!vals[i].is_const && !(vals[i].type == TY_FLOAT && vals[i].is_xmm) && is_hw_slot(vals[i].slot))
+                    if (uint8_t hw = slot_to_hw(vals[i].slot); hw != 3) regs[i] = hw;
+            static constexpr uint8_t SCRATCH[7] = { 0, 1, 2, 8, 9, 10, 11 };
+            for (int i = 0; i < 3; ++i) if (regs[i] == 255) {
+                uint8_t ch = 0; for (uint8_t c : SCRATCH) if (regs[0] != c && regs[1] != c && regs[2] != c) { ch = c; break; }
+                regs[i] = as_hw(vals[i], ch);
+            }
+            emit(OP_CALL_I64_3, dh, regs[0], regs[1], regs[2], reinterpret_cast<uint64_t>(fn));
+        }
         commit_dst(dst, dh);
         return Val{dst, false, 0, rcls, rty, u31};
     }
-    template <typename Fn>
-    Val call_c2(Fn fn, Val a0, Val a1, ValType rty, int target_slot = -1, bool u31 = false) {
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-        uint8_t dh = dst_hw(dst, 0), ah = as_hw(a0, 1), bh = as_hw(a1, 2);
-        emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(fn));
-        commit_dst(dst, dh);
-        return Val{dst, false, 0, -1, rty, u31};
-    }
-    template <typename Fn>
-    Val call_c3(Fn fn, Val a0, Val a1, Val a2, ValType rty, int target_slot = -1, bool u31 = false) {
-        Val vals[3] = { a0, a1, a2 };
-        uint8_t regs[3] = { 255, 255, 255 };
-        for (int i = 0; i < 3; ++i) {
-            if (!vals[i].is_const && !(vals[i].type == TY_FLOAT && vals[i].is_xmm) && is_hw_slot(vals[i].slot)) {
-                uint8_t hw = slot_to_hw(vals[i].slot); if (hw != 3) regs[i] = hw;
+
+    template <typename Fn, typename... Args>
+    Val call_f(Fn fn, int ts, bool tx, Args... args) {
+        uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : alloc_xtemp();
+        if constexpr (sizeof...(Args) == 0) {
+            uint8_t tmp = alloc_temp(), dh = dst_hw(tmp, 0);
+            emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(fn), dh); emit(OP_GP2X, dx, dh);
+        } else if constexpr (sizeof...(Args) == 1) {
+            Val fx = promote_float(args...);
+            if constexpr (std::is_same_v<decltype(fn(0.0)), double>) {
+                emit(OP_CALL_F64_1, dx, as_xmm(fx, 0), reinterpret_cast<uint64_t>(fn));
+            } else {
+                uint8_t tmp = alloc_temp(), dh = dst_hw(tmp, 0);
+                emit(OP_CALL_I64_1, dh, as_hw(fx, 1), reinterpret_cast<uint64_t>(fn)); emit(OP_GP2X, dx, dh);
+            }
+        } else if constexpr (sizeof...(Args) == 2) {
+            Val av[2] = { promote_float(args)... };
+            if constexpr (std::is_same_v<decltype(fn(0.0, 0.0)), double>) {
+                emit(OP_CALL_F64_2, dx, as_xmm(av[0], 0), as_xmm(av[1], 1), reinterpret_cast<uint64_t>(fn));
+            } else {
+                uint8_t tmp = alloc_temp(), dh = dst_hw(tmp, 0);
+                emit(OP_CALL_I64_2, dh, as_hw(av[0], 1), as_hw(av[1], 2), reinterpret_cast<uint64_t>(fn)); emit(OP_GP2X, dx, dh);
             }
         }
-        static constexpr uint8_t SCRATCH[7] = { 0, 1, 2, 8, 9, 10, 11 };
-        for (int i = 0; i < 3; ++i) if (regs[i] == 255) {
-            uint8_t ch = 0; for (uint8_t c : SCRATCH) if (regs[0] != c && regs[1] != c && regs[2] != c) { ch = c; break; }
-            regs[i] = as_hw(vals[i], ch);
-        }
-        uint8_t dst = (target_slot >= 0) ? static_cast<uint8_t>(target_slot) : alloc_temp();
-        uint8_t dh = dst_hw(dst, 0);
-        emit(OP_CALL_I64_3, dh, regs[0], regs[1], regs[2], reinterpret_cast<uint64_t>(fn));
-        commit_dst(dst, dh);
-        return Val{dst, false, 0, -1, rty, u31};
+        return Val{dx, false, 0, -1, TY_FLOAT, false, true};
     }
-    template <typename Fn>
-    Val call_f0(Fn fn, int ts = -1, bool tx = false) {
-        uint8_t tmp = alloc_temp(), dh = dst_hw(tmp, 0);
-        emit(OP_INPUT_I64, reinterpret_cast<uint64_t>(fn), dh);
-        uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : alloc_xtemp();
-        emit(OP_GP2X, dx, dh); return Val{dx, false, 0, -1, TY_FLOAT, false, true};
-    }
-    template <typename Fn>
-    Val call_f1(Fn fn, Val a0, int ts = -1, bool tx = false) {
-        Val fx = promote_float(a0);
-        uint8_t tmp = alloc_temp(), dh = dst_hw(tmp, 0), ah = as_hw(fx, 1);
-        emit(OP_CALL_I64_1, dh, ah, reinterpret_cast<uint64_t>(fn));
-        uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : alloc_xtemp();
-        emit(OP_GP2X, dx, dh); return Val{dx, false, 0, -1, TY_FLOAT, false, true};
-    }
-    template <typename Fn>
-    Val call_f2(Fn fn, Val a0, Val a1, int ts = -1, bool tx = false) {
-        Val fa = promote_float(a0), fb = promote_float(a1);
-        uint8_t tmp = alloc_temp(), dh = dst_hw(tmp, 0), ah = as_hw(fa, 1), bh = as_hw(fb, 2);
-        emit(OP_CALL_I64_2, dh, ah, bh, reinterpret_cast<uint64_t>(fn));
-        uint8_t dx = (tx && ts >= 3 && ts <= 15) ? static_cast<uint8_t>(ts) : alloc_xtemp();
-        emit(OP_GP2X, dx, dh); return Val{dx, false, 0, -1, TY_FLOAT, false, true};
-    }
-    template <typename Fn> Val call_v0(Fn fn) { emit(OP_CALL_VOID, reinterpret_cast<uint64_t>(fn)); return Val{0, true, 0, -1, TY_NONE, true}; }
-    template <typename Fn> Val call_v1(Fn fn, Val a0) { emit(OP_PRINT_I64, as_hw(a0, 0), reinterpret_cast<uint64_t>(fn)); return Val{0, true, 0, -1, TY_NONE, true}; }
+
+    template <typename Fn> Val call_c0(Fn fn, ValType r, int ts=-1, bool u=false)               { return call_c(fn, r, ts, u, -1); }
+    template <typename Fn> Val call_c1(Fn fn, Val a0, ValType r, int ts=-1, bool u=false, int rc=-1) { return call_c(fn, r, ts, u, rc, a0); }
+    template <typename Fn> Val call_c2(Fn fn, Val a0, Val a1, ValType r, int ts=-1, bool u=false) { return call_c(fn, r, ts, u, -1, a0, a1); }
+    template <typename Fn> Val call_c3(Fn fn, Val a0, Val a1, Val a2, ValType r, int ts=-1, bool u=false) { return call_c(fn, r, ts, u, -1, a0, a1, a2); }
+    template <typename Fn> Val call_f0(Fn fn, int ts=-1, bool tx=false)                        { return call_f(fn, ts, tx); }
+    template <typename Fn> Val call_f1(Fn fn, Val a0, int ts=-1, bool tx=false)                { return call_f(fn, ts, tx, a0); }
+    template <typename Fn> Val call_f2(Fn fn, Val a0, Val a1, int ts=-1, bool tx=false)        { return call_f(fn, ts, tx, a0, a1); }
+    template <typename Fn> Val call_v0(Fn fn)        { emit(OP_CALL_VOID, reinterpret_cast<uint64_t>(fn)); return Val{0, true, 0, -1, TY_NONE, true}; }
+    template <typename Fn> Val call_v1(Fn fn, Val a) { emit(OP_PRINT_I64, as_hw(a, 0), reinterpret_cast<uint64_t>(fn)); return Val{0, true, 0, -1, TY_NONE, true}; }
 
     void patch_jmp(uint32_t li, uint32_t tgt) {
         uint8_t op = S.lines()[li].opcodes[0];
@@ -307,13 +301,11 @@ struct IrEmitter {
     }
     void invalidate_u31(size_t si, std::string_view excl = {}) {
         size_t ei = find_block_end(si);
-        for (size_t i = si; i + 1 < ei; ++i) {
-            if (S.toks[i].type == Tok::Ident && S.toks[i].text != excl) {
-                Tok nt = S.toks[i + 1].type;
-                if (nt >= Tok::Assign && nt <= Tok::ShrAssign) {
-                    if (uint8_t* p = S.ctx().var_slots.find_ptr(S.toks[i].text)) S.ctx().slot_u31[*p] = false;
-                    S.ctx().bounded_arr_var.erase(S.toks[i].text);
-                }
+        for (size_t i = si; i + 1 < ei; ++i) if (S.toks[i].type == Tok::Ident && S.toks[i].text != excl) {
+            Tok nt = S.toks[i + 1].type;
+            if (nt >= Tok::Assign && nt <= Tok::ShrAssign) {
+                if (uint8_t* p = S.ctx().var_slots.find_ptr(S.toks[i].text)) S.ctx().slot_u31[*p] = false;
+                S.ctx().bounded_arr_var.erase(S.toks[i].text);
             }
         }
     }
@@ -323,7 +315,8 @@ struct IrEmitter {
         return false;
     }
     void pre_alloc_hot(FuncContext& fc, size_t si, bool is_main) {
-        StrFlatMap<uint64_t> sc(32); std::vector<bool> loop_st; int ld = 0, bd = 0; bool pl = false;
+        StrFlatMap<uint64_t> sc(32); StrFlatSet float_hint(16);
+        std::vector<bool> loop_st; int ld = 0, bd = 0; bool pl = false;
         for (size_t i = si; i < S.toks.size(); ++i) {
             const Token& tk = S.toks[i]; if (tk.type == Tok::Eof) break;
             if (is_main && (tk.type == Tok::Def || tk.type == Tok::Class) && bd == 0) {
@@ -341,10 +334,22 @@ struct IrEmitter {
             } else if (tk.type == Tok::Ident) {
                 if ((i + 1 < S.toks.size() && S.toks[i + 1].type == Tok::LParen) || (i > 0 && S.toks[i - 1].type == Tok::Dot)) continue;
                 sc[tk.text] += (1ULL << std::min(ld * 3, 18));
+                if (i + 2 < S.toks.size() && S.toks[i + 1].type == Tok::Colon && S.toks[i + 2].type == Tok::FloatCast) float_hint.insert(tk.text);
+                if (i + 1 < S.toks.size() && (S.toks[i + 1].type == Tok::Assign || S.toks[i + 1].type == Tok::DivAssign)) {
+                    if (S.toks[i + 1].type == Tok::DivAssign) float_hint.insert(tk.text);
+                    for (size_t j = i + 2; j < S.toks.size() && S.toks[j].type != Tok::Newline && S.toks[j].type != Tok::Dedent; ++j) {
+                        Tok jt = S.toks[j].type;
+                        if (jt == Tok::FloatLit || jt == Tok::Slash || jt == Tok::FloatCast ||
+                            (jt == Tok::Ident && (S.toks[j].text == "sqrt" || S.toks[j].text == "sin" || S.toks[j].text == "cos" ||
+                             S.toks[j].text == "log" || S.toks[j].text == "exp" || float_hint.count(S.toks[j].text)))) {
+                            float_hint.insert(tk.text); break;
+                        }
+                    }
+                }
             }
         }
         std::vector<std::pair<uint64_t, std::string_view>> rk; rk.reserve(sc.size());
-        sc.for_each([&](std::string_view n, uint64_t v) { if (!fc.var_slots.count(n)) rk.push_back({v, n}); });
+        sc.for_each([&](std::string_view n, uint64_t v) { if (!fc.var_slots.count(n) && !float_hint.count(n)) rk.push_back({v, n}); });
         std::sort(rk.begin(), rk.end(), [](auto& a, auto& b) { return a.first > b.first; });
         for (auto& [v, n] : rk) { (void)v; fc.var_slots[n] = alloc_slot_from(fc); }
     }

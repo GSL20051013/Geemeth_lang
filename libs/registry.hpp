@@ -20,3 +20,6 @@ public:
 };
 
 } // namespace Geemeth
+
+#define GSL_AS_STR(n, ...) #n,
+#define GSL_REG_LIB(mod_str, prop_ptr) inline const bool REG = NativeLibRegistry::reg({ mod_str, SYMS, sizeof(SYMS)/sizeof(SYMS[0]), &get_const, &emit_call, prop_ptr });

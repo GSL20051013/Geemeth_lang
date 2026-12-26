@@ -30,8 +30,7 @@ GSL_INLINE uint64_t str_chunk_hash(int64_t ptr) noexcept {
 GSL_INLINE bool str_chunk_eq(int64_t a, int64_t b) noexcept {
     if (a == b) return true;
     if (!a || !b) return false;
-    const uint64_t* pa = reinterpret_cast<const uint64_t*>(a);
-    const uint64_t* pb = reinterpret_cast<const uint64_t*>(b);
+    const uint64_t* pa = reinterpret_cast<const uint64_t*>(a), *pb = reinterpret_cast<const uint64_t*>(b);
     if (pa[-1] != pb[-1]) return false;
     for (size_t i = 0, n = static_cast<size_t>((pa[-1] + 7) >> 3); i < n; ++i) if (pa[i] != pb[i]) return false;
     return true;
@@ -83,10 +82,11 @@ private:
     }
 public:
     bool str_keys = false;
-    explicit FlatMap(bool sk = false) : table(static_cast<Slot*>(std::calloc(cap, sizeof(Slot)))), str_keys(sk) { if (!table) std::abort(); }
+    uint8_t val_type = TY_INT;
+    explicit FlatMap(bool sk = false, uint8_t vt = TY_INT)
+        : table(static_cast<Slot*>(std::calloc(cap, sizeof(Slot)))), str_keys(sk), val_type(vt) { if (!table) std::abort(); }
     ~FlatMap() { std::free(table); }
-    FlatMap(const FlatMap&) = delete;
-    FlatMap& operator=(const FlatMap&) = delete;
+    FlatMap(const FlatMap&) = delete; FlatMap& operator=(const FlatMap&) = delete;
 
     GSL_INLINE int64_t size() const noexcept { return static_cast<int64_t>(count) + (has_zero ? 1 : 0); }
     inline void clear() noexcept { std::memset(table, 0, cap * sizeof(Slot)); count = 0; has_zero = false; zero_val = 0; }
@@ -117,8 +117,7 @@ public:
             if (((cur - home) & mask) >= ((cur - hole) & mask)) { table[hole] = table[cur]; hole = cur; }
             cur = (cur + 1) & mask;
         }
-        table[hole] = {0, 0};
-        return true;
+        table[hole] = {0, 0}; return true;
     }
     template <typename Fn> void for_each(Fn&& fn) const {
         if (has_zero) fn(uint64_t(0), zero_val);
@@ -136,28 +135,43 @@ struct ListAllocator {
         return lo;
     }
 };
-struct StrAllocator  { BumpSlabArena slab; GSL_INLINE uint64_t* alloc_chunks(size_t n) noexcept { return static_cast<uint64_t*>(slab.alloc((n + 1) * 8)); } };
-struct ObjAllocator  { BumpSlabArena slab; GSL_INLINE int64_t*  alloc_obj(size_t s) noexcept { int64_t* m = static_cast<int64_t*>(slab.alloc(s * 8)); std::memset(m, 0, s * 8); return m; } };
 struct DictAllocator {
     std::vector<FlatMap*> maps;
     ~DictAllocator() { for (FlatMap* m : maps) delete m; }
-    GSL_INLINE FlatMap* alloc_map(bool sk) noexcept { FlatMap* m = new FlatMap(sk); maps.push_back(m); return m; }
+    GSL_INLINE FlatMap* alloc_map(bool sk, uint8_t vt = TY_INT) noexcept { FlatMap* m = new FlatMap(sk, vt); maps.push_back(m); return m; }
 };
 
 inline ListAllocator& list_alloc() noexcept { thread_local ListAllocator a; return a; }
-inline StrAllocator&  str_alloc()  noexcept { thread_local StrAllocator  a; return a; }
-inline ObjAllocator&  obj_alloc()  noexcept { thread_local ObjAllocator  a; return a; }
+inline BumpSlabArena& str_slab()   noexcept { thread_local BumpSlabArena a; return a; }
+inline BumpSlabArena& obj_slab()   noexcept { thread_local BumpSlabArena a; return a; }
 inline DictAllocator& dict_alloc() noexcept { thread_local DictAllocator a; return a; }
 
+GSL_INLINE int64_t* alloc_obj_mem(size_t slots) noexcept {
+    int64_t* m = static_cast<int64_t*>(obj_slab().alloc(slots * 8));
+    std::memset(m, 0, slots * 8); return m;
+}
 GSL_INLINE int64_t alloc_str_bytes(const char* src, int64_t len) noexcept {
     if (len < 0) len = 0;
     size_t nc = static_cast<size_t>((len + 7) >> 3); if (!nc) nc = 1;
-    uint64_t* raw = str_alloc().alloc_chunks(nc);
+    uint64_t* raw = static_cast<uint64_t*>(str_slab().alloc((nc + 1) * 8));
     raw[0] = static_cast<uint64_t>(len); raw[nc] = 0;
     if (len > 0 && src) std::memcpy(raw + 1, src, static_cast<size_t>(len));
     else if (nc == 1) raw[1] = 0;
     return reinterpret_cast<int64_t>(raw + 1);
 }
+
+struct ListBuilder {
+    int64_t* buf; int64_t len{0}, cap;
+    explicit ListBuilder(int64_t ic = 16) : buf(new int64_t[static_cast<size_t>(ic)]()), cap(ic) {}
+    GSL_INLINE void push(int64_t v) noexcept { if (GSL_UNLIKELY(len >= cap)) grow(); buf[len++] = v; }
+    GSL_NOINLINE void grow() noexcept {
+        int64_t nc = cap * 2; int64_t* nb = new int64_t[static_cast<size_t>(nc)]();
+        std::memcpy(nb, buf, static_cast<size_t>(len) * 8); delete[] buf; buf = nb; cap = nc;
+    }
+    GSL_INLINE int64_t finish(uint8_t etype = TY_INT, uint8_t is_tup = 0) noexcept {
+        return reinterpret_cast<int64_t>(list_alloc().alloc_list(len, cap, buf, etype, is_tup));
+    }
+};
 
 extern "C" {
 inline int64_t gsl_bridge_arr_oob_get(int64_t ptr, int64_t idx) noexcept {
@@ -183,26 +197,10 @@ class StrFlatMap {
 public:
     struct Slot { uint64_t hash{0}; const char* key{nullptr}; uint32_t len{0}; V val{}; };
 private:
-    static constexpr size_t SLAB_SZ = 4096;
-    std::vector<char*> slabs;
-    size_t slab_pos{SLAB_SZ};
+    BumpSlabArena key_arena;
     std::vector<Slot> slots;
     size_t cnt{0};
 
-    const char* copy_key(std::string_view sv) {
-        size_t need = sv.size() + 1;
-        if (slab_pos + need > SLAB_SZ) {
-            char* s = new char[need > SLAB_SZ ? need : SLAB_SZ];
-            slabs.push_back(s);
-            slab_pos = (need > SLAB_SZ) ? SLAB_SZ : need;
-            std::memcpy(s, sv.data(), sv.size()); s[sv.size()] = '\0';
-            return s;
-        }
-        char* d = slabs.back() + slab_pos;
-        std::memcpy(d, sv.data(), sv.size()); d[sv.size()] = '\0';
-        slab_pos += need;
-        return d;
-    }
     void rehash(size_t nc) {
         std::vector<Slot> ns(nc); size_t m = nc - 1;
         for (auto& s : slots) if (s.key) {
@@ -218,18 +216,10 @@ private:
 public:
     StrFlatMap() : slots(16) {}
     explicit StrFlatMap(size_t cap) : slots(cap) {}
-    ~StrFlatMap() { for (char* p : slabs) delete[] p; }
-    StrFlatMap(const StrFlatMap&) = delete;
-    StrFlatMap& operator=(const StrFlatMap&) = delete;
-    StrFlatMap(StrFlatMap&& o) noexcept : slabs(std::move(o.slabs)), slab_pos(o.slab_pos), slots(std::move(o.slots)), cnt(o.cnt) { o.cnt = 0; o.slab_pos = SLAB_SZ; }
-    StrFlatMap& operator=(StrFlatMap&& o) noexcept {
-        if (this != &o) {
-            for (char* p : slabs) delete[] p;
-            slabs = std::move(o.slabs); slab_pos = o.slab_pos; slots = std::move(o.slots); cnt = o.cnt;
-            o.cnt = 0; o.slab_pos = SLAB_SZ;
-        }
-        return *this;
-    }
+    StrFlatMap(const StrFlatMap&) = delete; StrFlatMap& operator=(const StrFlatMap&) = delete;
+    StrFlatMap(StrFlatMap&& o) noexcept = default;
+    StrFlatMap& operator=(StrFlatMap&& o) noexcept = default;
+
     GSL_INLINE size_t size() const noexcept { return cnt; }
     GSL_INLINE bool empty() const noexcept { return !cnt; }
     void clear() noexcept { for (auto& s : slots) { s.key = nullptr; s.val = V{}; } cnt = 0; }
@@ -251,7 +241,8 @@ public:
         uint64_t h = wyhash_bytes(sv.data(), sv.size());
         size_t m = slots.size() - 1, p = static_cast<size_t>(h & m);
         while (slots[p].key) { if (eq_sv(slots[p], h, sv)) return slots[p].val; p = (p + 1) & m; }
-        slots[p] = {h, copy_key(sv), static_cast<uint32_t>(sv.size()), V{}}; ++cnt;
+        auto cp = key_arena.copy_sv(sv);
+        slots[p] = {h, cp.empty() ? "" : cp.data(), static_cast<uint32_t>(sv.size()), V{}}; ++cnt;
         return slots[p].val;
     }
     bool erase(std::string_view sv) noexcept {
@@ -267,8 +258,7 @@ public:
             if (((cur - home) & m) >= ((cur - hole) & m)) { slots[hole] = std::move(slots[cur]); hole = cur; }
             cur = (cur + 1) & m;
         }
-        slots[hole].key = nullptr; slots[hole].val = V{};
-        return true;
+        slots[hole].key = nullptr; slots[hole].val = V{}; return true;
     }
     template <typename Fn> void for_each(Fn&& fn) const {
         for (const auto& s : slots) if (s.key) fn(std::string_view(s.key, s.len), s.val);

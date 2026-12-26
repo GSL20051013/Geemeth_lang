@@ -11,6 +11,69 @@ protected:
         return reinterpret_cast<CompilerExpr*>(reinterpret_cast<char*>(&st) - s_state_off);
     }
 
+    Val compile_dict_comp(int ts) {
+        size_t scan = S.cur, colon_pos = 0, for_pos = 0; int bd = 1;
+        while (scan < S.toks.size() && bd > 0) {
+            Tok st = S.toks[scan].type;
+            if (st == Tok::LBrace || st == Tok::LParen || st == Tok::LBracket) ++bd;
+            else if (st == Tok::RBrace || st == Tok::RParen || st == Tok::RBracket) --bd;
+            else if (bd == 1 && st == Tok::Colon && !colon_pos) colon_pos = scan;
+            else if (bd == 1 && st == Tok::For && !for_pos) for_pos = scan;
+            ++scan;
+        }
+        size_t rbp = scan ? scan - 1 : scan, kpos = S.cur, vpos = colon_pos + 1;
+        S.cur = for_pos + 1;
+        std::string lvar(S.advance().text); S.match(Tok::In);
+        uint8_t ds = E.alloc_hidden();
+        Val res = E.call_c1(&gsl_bridge_dict_alloc, Val{0,true,0}, TY_DICT, ds);
+        bool had = S.ctx().var_defined.count(lvar);
+        ValType pvty = S.ctx().var_types.count(lvar) ? S.ctx().var_types.at(lvar) : TY_INT;
+        uint8_t rv = E.get_var(lvar); S.ctx().var_defined.insert(lvar);
+        if (S.match(Tok::Range)) {
+            S.match(Tok::LParen); Val e1 = expr(), st{0,true,0,-1,TY_INT,true}, sp;
+            if (S.match(Tok::Comma)) { st = e1; sp = expr(); } else sp = e1;
+            S.match(Tok::RParen); S.ctx().var_types[lvar] = TY_INT;
+            bool has_if = S.match(Tok::If); size_t cpos = S.cur;
+            E.store_val(rv, st); uint8_t ss = E.alloc_hidden(); E.store_val(ss, sp);
+            uint32_t eg = E.emit(OP_CMP_JGE, E.as_hw(Val{rv,false,0},0), E.as_hw(Val{ss,false,0},1), 0);
+            uint32_t lb = static_cast<uint32_t>(S.lines().size()), sj = 0;
+            if (has_if) { S.cur = cpos; sj = compile_cond_jump(false, 0); }
+            S.cur = kpos; Val kv = DictFeature::normalize_key(E, expr());
+            S.cur = vpos; Val vv = expr();
+            E.call_c3(&gsl_bridge_dict_set, res, kv, vv, TY_NONE);
+            if (has_if) E.patch_jmp(sj, static_cast<uint32_t>(S.lines().size()));
+            if (IrEmitter::is_hw_slot(rv)) E.emit(OP_ADD_RI8, IrEmitter::slot_to_hw(rv), 1); else E.emit(OP_ADD_MEM_I8, rv, 1);
+            E.emit(OP_CMP_JL, E.as_hw(Val{rv,false,0},0), E.as_hw(Val{ss,false,0},1), lb);
+            E.patch_jmp(eg, static_cast<uint32_t>(S.lines().size())); E.free_hidden(ss);
+        } else {
+            Val iv = expr(); ValType ety = TY_INT;
+            if (iv.type == TY_STR) { iv = E.call_c1(&gsl_bridge_str_chars, iv, TY_LIST); ety = TY_STR8; }
+            else if (iv.type == TY_STR8) { iv = E.call_c1(&gsl_bridge_str8_chars, iv, TY_LIST); ety = TY_STR8; }
+            S.ctx().var_types[lvar] = ety;
+            bool has_if = S.match(Tok::If); size_t cpos = S.cur;
+            uint8_t as = E.alloc_hidden(), is = E.alloc_hidden(), ls = E.alloc_hidden();
+            E.store_val(as, iv); E.store_val(is, Val{0,true,0});
+            uint8_t lh = E.dst_hw(ls, 0); E.emit(OP_LEN_ARR, lh, E.as_hw(Val{as,false,0},1)); E.commit_dst(ls, lh);
+            uint32_t eg = E.emit(OP_CMP_JGE, E.as_hw(Val{is,false,0},0), E.as_hw(Val{ls,false,0},1), 0);
+            uint32_t lb = static_cast<uint32_t>(S.lines().size()), sj = 0;
+            uint8_t vh = E.dst_hw(rv, 0); E.emit(OP_ARR_GET, vh, E.as_hw(Val{as,false,0},0), E.as_hw(Val{is,false,0},1)); E.commit_dst(rv, vh);
+            if (has_if) { S.cur = cpos; sj = compile_cond_jump(false, 0); }
+            S.cur = kpos; Val kv = DictFeature::normalize_key(E, expr());
+            S.cur = vpos; Val vv = expr();
+            E.call_c3(&gsl_bridge_dict_set, res, kv, vv, TY_NONE);
+            if (has_if) E.patch_jmp(sj, static_cast<uint32_t>(S.lines().size()));
+            if (IrEmitter::is_hw_slot(is)) E.emit(OP_ADD_RI8, IrEmitter::slot_to_hw(is), 1); else E.emit(OP_ADD_MEM_I8, is, 1);
+            E.emit(OP_CMP_JL, E.as_hw(Val{is,false,0},0), E.as_hw(Val{ls,false,0},1), lb);
+            E.patch_jmp(eg, static_cast<uint32_t>(S.lines().size()));
+            E.free_hidden(ls); E.free_hidden(is); E.free_hidden(as);
+        }
+        if (!had) S.ctx().var_defined.erase(lvar); else S.ctx().var_types[lvar] = pvty;
+        S.cur = rbp + 1;
+        uint8_t out_s = ts >= 0 ? static_cast<uint8_t>(ts) : E.alloc_temp();
+        E.store_val(out_s, res); E.free_hidden(ds);
+        return Val{out_s, false, 0, -1, TY_DICT};
+    }
+
     uint32_t compile_cond_jump(bool jt, uint32_t tgt) override {
         Val lhs = bit_or(); Tok op = S.peek().type; bool nin = (op == Tok::Not && S.peek(1).type == Tok::In);
         if (op == Tok::In || nin) {
@@ -109,22 +172,26 @@ protected:
     }
 
     Val logic_or(int ts = -1, bool tx = false) {
-        Val lhs = logic_and(ts, tx);
+        Val lhs = logic_and(-1, tx);
         while (S.match(Tok::Or)) {
-            uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(); E.store_val(dst, lhs);
-            uint32_t jt = E.emit(lhs.type==TY_FLOAT?OP_FTEST_JNZ:OP_TEST_JNZ, E.as_hw(Val{dst,false,0}, 0), 0);
-            Val rhs = logic_and(dst, false); E.store_val(dst, rhs); E.patch_jmp(jt, static_cast<uint32_t>(S.lines().size()));
+            uint8_t acc = E.alloc_hidden(); E.store_val(acc, lhs);
+            uint32_t jt = E.emit(lhs.type==TY_FLOAT?OP_FTEST_JNZ:OP_TEST_JNZ, E.as_hw(Val{acc,false,0}, 0), 0);
+            Val rhs = logic_and(-1, false); E.store_val(acc, rhs); E.patch_jmp(jt, static_cast<uint32_t>(S.lines().size()));
+            uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp();
+            E.store_val(dst, Val{acc,false,0}); E.free_hidden(acc);
             lhs = Val{dst, false, 0, -1, rhs.type, lhs.u31 && rhs.u31};
         }
         return lhs;
     }
 
     Val logic_and(int ts = -1, bool tx = false) {
-        Val lhs = logic_not(tx ? -1 : ts);
+        Val lhs = logic_not(-1);
         while (S.match(Tok::And)) {
-            uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp(); E.store_val(dst, lhs);
-            uint32_t jf = E.emit(lhs.type==TY_FLOAT?OP_FTEST_JZ:OP_TEST_JZ, E.as_hw(Val{dst,false,0}, 0), 0);
-            Val rhs = logic_not(dst); E.store_val(dst, rhs); E.patch_jmp(jf, static_cast<uint32_t>(S.lines().size()));
+            uint8_t acc = E.alloc_hidden(); E.store_val(acc, lhs);
+            uint32_t jf = E.emit(lhs.type==TY_FLOAT?OP_FTEST_JZ:OP_TEST_JZ, E.as_hw(Val{acc,false,0}, 0), 0);
+            Val rhs = logic_not(-1); E.store_val(acc, rhs); E.patch_jmp(jf, static_cast<uint32_t>(S.lines().size()));
+            uint8_t dst = (!tx && ts >= 0) ? static_cast<uint8_t>(ts) : E.alloc_temp();
+            E.store_val(dst, Val{acc,false,0}); E.free_hidden(acc);
             lhs = Val{dst, false, 0, -1, rhs.type, lhs.u31 && rhs.u31};
         }
         return lhs;
@@ -370,7 +437,7 @@ protected:
                 if (fa.is_const && fb.is_const) return Val{0,true,std::bit_cast<int64_t>(std::pow(std::bit_cast<double>(fa.imm),std::bit_cast<double>(fb.imm))),-1,TY_FLOAT};
                 if (fb.is_const && std::bit_cast<double>(fb.imm) == 2.0) { uint8_t dx=(tx&&ts>=3&&ts<=15)?static_cast<uint8_t>(ts):E.alloc_xtemp(); E.emit(OP_XMOV_RR,dx,E.as_xmm(fa,0)); E.emit(OP_XMUL_RR,dx,dx); return Val{dx,false,0,-1,TY_FLOAT,false,true}; }
                 if (fb.is_const && std::bit_cast<double>(fb.imm) == 0.5) { uint8_t dx=(tx&&ts>=3&&ts<=15)?static_cast<uint8_t>(ts):E.alloc_xtemp(); E.emit(OP_XSQRT_R,dx,E.as_xmm(fa,0)); return Val{dx,false,0,-1,TY_FLOAT,false,true}; }
-                return E.call_f2(&gsl_bridge_pow_f64, fa, fb, ts, tx);
+                return E.call_f2(static_cast<double(*)(double,double)>(&std::pow), fa, fb, ts, tx);
             }
             if (lhs.is_const && rhs.is_const) { int64_t r = gsl_bridge_ipow(lhs.imm, rhs.imm); return Val{0,true,r,-1,TY_INT,r>=0&&r<=0x7FFFFFFFLL}; }
             if (rhs.is_const) { if (!rhs.imm) return Val{0,true,1,-1,TY_INT,true}; if (rhs.imm == 1) return lhs; }
@@ -469,18 +536,10 @@ protected:
                 }
                 if (is_sl) {
                     bool unit_step = (stepv.is_const && stepv.imm == 1);
-                    if (unit_step) {
-                        if (stv.is_const && stv.imm == INT64_MIN) stv.imm = 0;
-                        if (env.is_const && env.imm == INT64_MIN) env.imm = INT64_MAX;
-                    }
-                    if (cv.type == TY_STR || cv.type == TY_STR8) {
-                        cv = StrFeature::slice(E, cv, stv, env, ts, stepv);
-                    } else if (unit_step) {
-                        cv = E.call_c3(&gsl_bridge_list_slice, cv, stv, env, TY_LIST, ts);
-                    } else {
-                        E.call_c1(&gsl_bridge_set_slice_step, stepv, TY_NONE);
-                        cv = E.call_c3(&gsl_bridge_list_slice_step_cur, cv, stv, env, TY_LIST, ts);
-                    }
+                    if (unit_step) { if (stv.is_const && stv.imm == INT64_MIN) stv.imm = 0; if (env.is_const && env.imm == INT64_MIN) env.imm = INT64_MAX; }
+                    if (cv.type == TY_STR || cv.type == TY_STR8) cv = StrFeature::slice(E, cv, stv, env, ts, stepv);
+                    else if (unit_step) cv = E.call_c3(&gsl_bridge_list_slice, cv, stv, env, TY_LIST, ts);
+                    else { E.call_c1(&gsl_bridge_set_slice_step, stepv, TY_NONE); cv = E.call_c3(&gsl_bridge_list_slice_step_cur, cv, stv, env, TY_LIST, ts); }
                     ci.clear(); continue;
                 }
                 Val idx = stv;
@@ -522,17 +581,29 @@ protected:
         }
         if (S.match(Tok::LBrace)) {
             if (S.match(Tok::RBrace)) return E.call_c1(&gsl_bridge_dict_alloc, Val{0,true,0}, TY_DICT, (!tx)?ts:-1);
+            size_t sc = S.cur; int bd = 1; bool has_colon = false, has_for = false;
+            while (sc < S.toks.size() && bd > 0) {
+                Tok st = S.toks[sc].type;
+                if (st == Tok::LBrace || st == Tok::LParen || st == Tok::LBracket) ++bd;
+                else if (st == Tok::RBrace || st == Tok::RParen || st == Tok::RBracket) --bd;
+                else if (bd == 1 && st == Tok::Colon) has_colon = true;
+                else if (bd == 1 && st == Tok::For) { has_for = true; break; }
+                ++sc;
+            }
+            if (has_colon && has_for) return compile_dict_comp((!tx)?ts:-1);
             Val first = expr();
             if (S.match(Tok::Colon)) {
-                std::vector<std::pair<Val, Val>> items; bool has_str = false;
+                std::vector<std::pair<Val, Val>> items; bool has_str = false; ValType vt0 = TY_INT; bool same_vt = true;
                 first = DictFeature::normalize_key(E, first, &has_str);
-                items.push_back({first, expr()}); S.match(Tok::Comma);
+                Val v0 = expr(); vt0 = v0.type; items.push_back({first, v0}); S.match(Tok::Comma);
                 while (S.peek().type != Tok::RBrace && S.peek().type != Tok::Eof) {
                     Val k = DictFeature::normalize_key(E, expr(), &has_str); S.match(Tok::Colon);
-                    items.push_back({k, expr()}); S.match(Tok::Comma);
+                    Val v = expr(); if (v.type != vt0) same_vt = false;
+                    items.push_back({k, v}); S.match(Tok::Comma);
                 }
                 S.match(Tok::RBrace);
                 Val d = E.call_c1(&gsl_bridge_dict_alloc, Val{0,true,has_str?1:0}, TY_DICT, (!tx)?ts:-1);
+                if (same_vt && vt0 != TY_INT) E.call_c2(&gsl_bridge_dict_set_vtype, d, Val{0,true,static_cast<int64_t>(vt0)}, TY_NONE);
                 for (const auto& [k, v] : items) E.call_c3(&gsl_bridge_dict_set, d, k, v, TY_NONE);
                 return d;
             }
@@ -550,15 +621,9 @@ protected:
             if (S.peek().type == Tok::LParen) { S.advance(); if (S.match(Tok::RParen)) return Val{0,true,0,-1,TY_STR8}; Val in = expr(); S.match(Tok::RParen); return StrFeature::promote(E, in); }
             return Val{0, true, TY_STR, -1, TY_INT};
         }
-        if (S.match(Tok::IntCast)) {
-            if (S.peek().type == Tok::LParen) return BuiltinsFeature::compile_int_cast(E, (!tx)?ts:-1);
-            return Val{0, true, TY_INT, -1, TY_INT};
-        }
-        if (S.match(Tok::FloatCast)) {
-            if (S.peek().type == Tok::LParen) return BuiltinsFeature::compile_float_cast(E, ts, tx);
-            return Val{0, true, TY_FLOAT, -1, TY_INT};
-        }
-        if (S.match(Tok::Input)) { S.match(Tok::LParen); BuiltinsFeature::emit_prompt(E); S.match(Tok::RParen); return E.call_c0(&gsl_bridge_input_str, TY_STR, (!tx)?ts:-1); }
+        if (S.match(Tok::IntCast))   { return (S.peek().type == Tok::LParen) ? BuiltinsFeature::compile_int_cast(E, (!tx)?ts:-1) : Val{0,true,TY_INT,-1,TY_INT}; }
+        if (S.match(Tok::FloatCast)) { return (S.peek().type == Tok::LParen) ? BuiltinsFeature::compile_float_cast(E, ts, tx) : Val{0,true,TY_FLOAT,-1,TY_INT}; }
+        if (S.match(Tok::Input))     { S.match(Tok::LParen); BuiltinsFeature::emit_prompt(E); S.match(Tok::RParen); return E.call_c0(&gsl_bridge_input_str, TY_STR, (!tx)?ts:-1); }
 
         if (S.peek().type == Tok::Ident) {
             std::string nm(S.advance().text);
@@ -589,9 +654,6 @@ protected:
                     S.next_call_no_live_temps = prev_nl;
                     return res;
                 }
-                if (S.ctx().var_defined.count(nm) && S.ctx().var_types.count(nm) && S.ctx().var_types.at(nm) == TY_FN) {
-                    return emit_call_fn_val(Val{E.get_var(nm), false, 0, -1, TY_FN}, pa, ts, tx);
-                }
                 if (S.ctx().var_defined.count(nm) && S.ctx().var_cls.count(nm)) {
                     int vc = S.ctx().var_cls.at(nm);
                     if (int cmi = S.classes[vc].find_method("__call__"); cmi >= 0) {
@@ -599,13 +661,15 @@ protected:
                         full.insert(full.end(), pa.begin(), pa.end()); return emit_call_to_fid(m.func_id, full, kw, ts, tx, m.ret_cls, m.ret_type);
                     }
                 }
+                if (S.ctx().var_defined.count(nm)) {
+                    return emit_call_fn_val(Val{E.get_var(nm), false, 0, -1, TY_FN}, pa, ts, tx);
+                }
                 E.warn("[Geemeth Warning] NameError: function '" + nm + "' is not defined"); return Val{0,true,0,-1,TY_INT,true};
             }
             S.last_expr_ident = nm;
             if (!S.ctx().var_defined.count(nm)) {
-                if (const size_t* fp = S.func_ids.find_ptr(nm)) {
+                if (const size_t* fp = S.func_ids.find_ptr(nm))
                     return Val{0, true, static_cast<int64_t>(S.engine_ptr ? S.engine_ptr->ensure_fn_slot(*fp) : 0), -1, TY_FN};
-                }
                 if (int ci = E.find_class(nm); ci >= 0) return Val{0, true, 100 + ci, -1, TY_INT};
                 if (nm == "bool")  return Val{0, true, TY_BOOL, -1, TY_INT};
                 if (nm == "list" || nm == "tuple") return Val{0, true, TY_LIST, -1, TY_INT};
@@ -637,7 +701,7 @@ public:
         s_state_off = reinterpret_cast<const char*>(&S) - reinterpret_cast<const char*>(this);
         S.script_dir = std::move(base_dir);
         S.toks = Lexer(source, S.lex_arena).tokenize();
-        S.funcs.emplace_back(); S.func_params.resize(1); S.ctx_stack.push_back(FuncContext{0});
+        S.funcs.emplace_back(); S.func_params.resize(1); func_va_idx.resize(1, -1); S.ctx_stack.push_back(FuncContext{0});
         S.cb_expr        = [](CompilerState& st, int ts, bool tx) -> Val { return from_state(st)->expr(ts, tx); };
         S.cb_cond_jump   = [](CompilerState& st, bool jt, uint32_t t) -> uint32_t { return from_state(st)->compile_cond_jump(jt, t); };
         S.cb_block       = [](CompilerState& st) { from_state(st)->compile_block(); };
@@ -660,6 +724,7 @@ public:
         E.store_val(c0.var_slots["__name__"], Val{0, true, IrEmitter::pack_str8("__main__"), -1, TY_STR8});
         S.skip_newlines(); while (S.peek().type != Tok::Eof) { statement(); S.skip_newlines(); }
         E.emit(OP_RET_VOID);
+        OptPass::optimize_function(S.funcs[0].lines, false);
     }
 };
 
